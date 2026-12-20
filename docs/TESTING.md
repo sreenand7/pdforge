@@ -1,0 +1,75 @@
+# Testing Strategy
+
+Tests use Qt Test and run through CTest. Each implementation task adds tests for the behavior it introduces.
+
+## Layers
+
+### Unit tests
+
+Cover logic that does not need a real PDF:
+
+- protocol encoding, bounds checks, request identifiers, and malformed messages;
+- worker lifecycle and error mapping;
+- page geometry, zoom, fit calculations, and tile selection;
+- coordinate conversion, including rotation and fractional display scaling;
+- cache limits and eviction;
+- request generation and stale-result rejection;
+- settings serialization and recent-file handling when added.
+
+### Worker integration tests
+
+Use the real worker executable and generated fixtures:
+
+- handshake, version mismatch, orderly shutdown, crashes, and timeouts;
+- PDFium library initialization, loading a generated in-memory PDF, page count, page dimensions, and a rendered bitmap pixel check through `offline-pdf-worker --self-test` (CTest target `pdfium-smoke`);
+- opening documents, page counts, page sizes, and typed errors;
+- rendering pages and clipped tiles, pixel limits, and invalid page requests;
+- concurrent or repeated requests, cancellation, and stale responses;
+- oversized messages and malformed worker output;
+- save and reopen behavior for every supported edit.
+
+PDFium runs only in the worker. Tests inspect its results through the protocol and rendered output. Building and running tests requires the pinned PDFium library staged by `scripts/build-pdfium.sh`; the test suite does not require network access at test time.
+
+### Build and notice checks
+
+Before release, run `./scripts/generate-third-party-notices.py --check` after building PDFium to verify `THIRD_PARTY_NOTICES.md` matches the pinned checkout, GN arguments, and compiled archive object inventory.
+
+### UI tests
+
+Run widget tests offscreen through Qt Test. Cover the empty state, open dialog integration where practical, page navigation, zoom controls, focus and shortcuts, loading state, and error presentation.
+
+### Manual checks
+
+Run on Fedora KDE under Wayland and X11. Check fractional scaling, multiple monitors, file-manager opening, printing, and desktop theme behavior as those features are added.
+
+## Fixtures
+
+Generate small PDFs in tests where possible: blank pages with known dimensions, solid-color regions, distinct pages, and malformed structures. These are easy to license and produce stable expectations.
+
+Maintain a legally redistributable corpus for broader integration work, covering multi-column text, embedded fonts, image-heavy and scanned pages, large page counts, rotations, annotations, outlines, links, AcroForms, encryption, damage, unusual color spaces, and attachments. Do not commit private documents.
+
+Rendered-image assertions use simple known inputs. Font rasterization and library version differences make broad pixel-exact comparisons brittle.
+
+## Security and failure tests
+
+- Run malformed and truncated files in the worker and verify the UI remains usable.
+- Kill the worker during a request and verify clear recovery.
+- Simulate a hung worker and verify timeout termination.
+- Request extreme page dimensions or render sizes and verify rejection before allocation.
+- Fuzz protocol decoding and worker adapters with bounded inputs.
+- With network access disabled, verify that startup and supported document operations make no outbound connections.
+
+Redaction tests must reopen the output with an independent extraction path, check rendered regions, and inspect object retention. The test must fail if removed text remains recoverable.
+
+## Performance measurements
+
+Record a baseline on the development machine before setting budgets: startup, open time, first-page time, page-change latency, zoom response, peak memory, cache behavior, and worker restart time. Test large page counts and high-resolution images separately. Do not publish performance claims without measurements.
+
+## Release gates
+
+- No known data-loss defects.
+- Core worker, save/reopen, and UI tests pass.
+- Expensive work does not block the UI.
+- Documented resource limits hold on large and malformed documents.
+- Offline and outbound-connection checks pass.
+- Distributed binaries include accurate license and third-party notices.

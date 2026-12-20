@@ -1,0 +1,64 @@
+# Build directories
+/build/
+/build-*/
+/cmake-build-*/
+/out/
+
+# CMake generated files
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+compile_commands.json
+CTestTestfile.cmake
+Testing/
+
+# Compiled binaries and libraries
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dll
+*.exe
+*.dylib
+*.class
+
+# Qt generated files
+moc_*.cpp
+qrc_*.cpp
+ui_*.h
+*.qmlc
+*.jsc
+
+# IDE and editor settings
+.idea/
+.vscode/
+*.user
+*.user.*
+
+# Temporary files
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+*~
+
+# Logs
+*.log
+
+# OS-generated files
+.DS_Store
+Thumbs.db
+.directory
+
+# Local environment files
+.env
+.env.*
+!.env.example
+
+# Local test documents and generated PDFs
+/test-data/
+/test-output/
+/output/
