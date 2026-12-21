@@ -1,52 +1,53 @@
-add_executable(offline-pdf-tests
+add_executable(pdforge-tests
     MainWindowTest.cpp
 )
 
-target_link_libraries(offline-pdf-tests PRIVATE offline-pdf-ui Qt6::Test)
-offlinepdf_enable_warnings(offline-pdf-tests)
+target_link_libraries(pdforge-tests PRIVATE pdforge-ui Qt6::Test)
+offlinepdf_enable_warnings(pdforge-tests)
+add_dependencies(pdforge-tests pdforge-worker worker-test-fixture)
 
-add_test(NAME main-window COMMAND offline-pdf-tests)
+add_test(NAME main-window COMMAND pdforge-tests)
 set_tests_properties(main-window PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )
 
-add_executable(offline-pdf-protocol-tests
+add_executable(pdforge-protocol-tests
     ProtocolTest.cpp
 )
 
-target_link_libraries(offline-pdf-protocol-tests PRIVATE offline-pdf-protocol Qt6::Test)
-offlinepdf_enable_warnings(offline-pdf-protocol-tests)
+target_link_libraries(pdforge-protocol-tests PRIVATE pdforge-protocol Qt6::Test)
+offlinepdf_enable_warnings(pdforge-protocol-tests)
 
-add_test(NAME protocol COMMAND offline-pdf-protocol-tests)
+add_test(NAME protocol COMMAND pdforge-protocol-tests)
 
-add_executable(offline-pdf-worker-tests
+add_executable(pdforge-worker-tests
     WorkerProcessTest.cpp
 )
 
-target_link_libraries(offline-pdf-worker-tests PRIVATE offline-pdf-protocol Qt6::Test)
-offlinepdf_enable_warnings(offline-pdf-worker-tests)
-add_dependencies(offline-pdf-worker-tests offline-pdf-worker)
+target_link_libraries(pdforge-worker-tests PRIVATE pdforge-protocol Qt6::Test)
+offlinepdf_enable_warnings(pdforge-worker-tests)
+add_dependencies(pdforge-worker-tests pdforge-worker)
 
-add_test(NAME worker-process COMMAND offline-pdf-worker-tests)
+add_test(NAME worker-process COMMAND pdforge-worker-tests)
 
-add_test(NAME pdfium-smoke COMMAND offline-pdf-worker --self-test)
+add_test(NAME pdfium-smoke COMMAND pdforge-worker --self-test)
 set_tests_properties(pdfium-smoke PROPERTIES TIMEOUT 30)
 
 add_executable(worker-test-fixture
     FakeWorker.cpp
 )
 
-target_link_libraries(worker-test-fixture PRIVATE offline-pdf-protocol Qt6::Core)
+target_link_libraries(worker-test-fixture PRIVATE pdforge-protocol Qt6::Core)
 offlinepdf_enable_warnings(worker-test-fixture)
 
-add_executable(offline-pdf-worker-client-tests
+add_executable(pdforge-worker-client-tests
     WorkerClientTest.cpp
 )
 
-target_link_libraries(offline-pdf-worker-client-tests
-    PRIVATE offline-pdf-worker-client offline-pdf-protocol Qt6::Test
+target_link_libraries(pdforge-worker-client-tests
+    PRIVATE pdforge-worker-client pdforge-protocol Qt6::Test
 )
-offlinepdf_enable_warnings(offline-pdf-worker-client-tests)
-add_dependencies(offline-pdf-worker-client-tests offline-pdf-worker worker-test-fixture)
+offlinepdf_enable_warnings(pdforge-worker-client-tests)
+add_dependencies(pdforge-worker-client-tests pdforge-worker worker-test-fixture)
 
-add_test(NAME worker-client COMMAND offline-pdf-worker-client-tests)
+add_test(NAME worker-client COMMAND pdforge-worker-client-tests)

@@ -4,12 +4,12 @@
 
 The application has two processes:
 
-- `offline-pdf` contains the Qt Widgets interface, view state, and app-owned data. It never loads PDFs.
-- `offline-pdf-worker` parses documents, extracts information, renders pages, and later performs edits and saves. It uses PDFium through its public C API.
+- `pdforge` contains the Qt Widgets interface, view state, and app-owned data. It never loads PDFs.
+- `pdforge-worker` parses documents, extracts information, renders pages, and later performs edits and saves. It uses PDFium through its public C API.
 
 PDFium headers and types are confined to `src/worker`. The interface communicates through a versioned message protocol with request identifiers, bounded payloads, and explicit error results. The worker runs as an untrusted-input component: crashes, hangs, and malformed responses must not take down the UI process.
 
-One worker process serves a document at a time. Closing or replacing a document shuts down its worker. A failed worker is reported and discarded; a new worker is started for the next document. Process isolation contains parser crashes, but it is not a complete operating-system sandbox. Any future sandboxing is added around the worker, not by moving PDF parsing back into the UI process.
+One worker process serves at most one open document at a time. `OpenDocument` loads a local file and returns `DocumentMetadata` containing only the page count and page dimensions; a second open request is rejected until the current document closes. `RenderPage` renders a page of the open document and returns `RenderedPage`. `CloseDocument` releases the PDFium document handle and returns `DocumentClosed`, after which the same worker can open another document. `Shutdown` releases any open document and exits. A failed worker is reported and discarded; a new worker is started for the next operation. Process isolation contains parser crashes, but it is not a complete operating-system sandbox. Any future sandboxing is added around the worker, not by moving PDF parsing back into the UI process.
 
 There is no engine factory. The worker directly uses the PDFium adapter. Another engine is introduced only if a concrete requirement cannot be met.
 
@@ -31,12 +31,23 @@ Create modules when they have code and tests. Application state and rendering po
 
 The UI requests page geometry and rendered regions from the worker. Rendering is asynchronous. The UI never waits on the GUI thread for PDF parsing or rasterization.
 
-- Visible content is requested first, followed by nearby prefetch regions.
-- The view divides large pages into tiles. Tile size and total cached pixels have hard limits.
-- Repeated requests are coalesced. A request carries document and view generations, and results from an older generation are discarded.
-- The UI owns a byte-bounded cache of decoded images. It does not keep a disk cache of rendered pages.
-- Rotation and scale are part of the cache key. Closing a document releases its cache.
-- The worker checks requested dimensions and pixel counts before allocating. Oversized requests return an error.
+First-page display is implemented as a single bounded `RenderPage` request after `DocumentMetadata` arrives:
+
+- The request payload is JSON: `{"pageIndex": 0, "maxWidth": W, "maxHeight": H}`. `pageIndex` is zero-based.
+- The worker loads the page with PDFium, scales it to fit within `maxWidth` and `maxHeight` while preserving its aspect ratio, fills a white background, and renders into an alpha BGRA bitmap with `FPDFBitmap_Create` and `FPDF_RenderPageBitmap`.
+- The response payload is binary: a 24-byte header followed by pixels. The header starts with `IMG1`, identifies pixel format `1` (BGRA8888, bytes B, G, R, A, independent alpha) with reserved bytes, and stores big-endian `pageIndex`, `width`, `height`, and `stride`. Rows are top-to-bottom and each pixel is four bytes. The frame header, request identifier, version, and 64 MiB frame limit are unchanged.
+- Render limits are 4096 pixels per dimension, 8,388,608 total pixels, and 33,554,432 pixel bytes (32 MiB). The 24-byte image header keeps the largest response under 32 MiB plus 24 bytes, within the existing 64 MiB frame cap; frame limits were not raised. The worker validates requested dimensions and pixel counts before allocating a bitmap, and the protocol validates image headers, strides, and buffer sizes before transmitting or decoding pixels.
+- Render errors use typed protocol errors: `no_document_open`, `invalid_page`, `invalid_payload`, `resource_limit`, and `render_failed`.
+- The UI wraps the decoded byte buffer in a QImage without copying the pixels and applies the display scale to preserve high-DPI sizing. The worker writes the frame header and image payload separately to avoid assembling a second copy for transmission.
+- Closing or replacing a document clears the displayed page and discards pending render results by request identifier. A render response that arrives during shutdown is ignored.
+
+Tile rendering, prefetching, request coalescing, and a bounded cache are not implemented yet:
+
+- Visible content will be requested first, followed by nearby prefetch regions.
+- The view will divide large pages into tiles. Tile size and total cached pixels will have hard limits.
+- Repeated requests will be coalesced. Requests will carry document and view generations, and results from an older generation will be discarded.
+- The UI will own a byte-bounded cache of decoded images. It will not keep a disk cache of rendered pages.
+- Rotation and scale will be part of the cache key. Closing a document will release its cache.
 - A native render call may not be interruptible. A worker that exceeds its deadline can be terminated and restarted without blocking the UI.
 
 Text extraction, search, and annotation work use the same request model when they are implemented. Expensive jobs return progress and can be cancelled between bounded units of work.
@@ -63,7 +74,7 @@ Saving is implemented with the first editing feature. It follows these rules:
 
 ## Errors and limits
 
-Worker operations return typed errors: invalid file, password required, incorrect password, unsupported security, unsupported feature, corrupted document, resource limit exceeded, cancelled, worker unavailable, and internal error. The UI shows a concise message and keeps diagnostic details in local logs.
+Worker operations return typed errors: missing or unreadable file, invalid or corrupted document, password required, unsupported security, unsupported feature, resource limit exceeded, cancelled, worker unavailable, and internal error. Document lifecycle errors such as opening while a document is already open are also typed. The UI shows a concise message and keeps diagnostic details in local logs. PDFium error codes are mapped to protocol errors in the worker; the UI never interprets engine-specific codes.
 
 Messages, strings, page counts, geometry, image dimensions, cache size, and render time have limits. PDF JavaScript, XFA, launch actions, embedded-file execution, and remote resource loading are disabled. External links require an explicit user action when link support is added.
 

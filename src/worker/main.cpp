@@ -1,4 +1,5 @@
 #include "pdf/Protocol.h"
+#include "worker/PdfiumDocument.h"
 #include "worker/PdfiumLibrary.h"
 #include "worker/PdfiumSelfTest.h"
 
@@ -58,11 +59,15 @@ bool writeAll(int descriptor, const char *data, qsizetype size)
 
 bool sendFrame(const Frame &frame)
 {
-    const std::optional<QByteArray> encoded = offlinepdf::protocol::encodeFrame(frame);
-    if (!encoded.has_value()) {
+    const std::optional<QByteArray> header = offlinepdf::protocol::encodeFrameHeader(frame);
+    if (!header.has_value()) {
         return false;
     }
-    return writeAll(STDOUT_FILENO, encoded->constData(), encoded->size());
+    if (!writeAll(STDOUT_FILENO, header->constData(), header->size())) {
+        return false;
+    }
+    return frame.payload.isEmpty()
+        || writeAll(STDOUT_FILENO, frame.payload.constData(), frame.payload.size());
 }
 
 bool sendError(quint64 requestId, const QString &code, const QString &message)
@@ -82,7 +87,7 @@ int main(int argc, char *argv[])
     std::signal(SIGPIPE, SIG_IGN);
 
     QCoreApplication application(argc, argv);
-    QCoreApplication::setApplicationName(QStringLiteral("offline-pdf-worker"));
+    QCoreApplication::setApplicationName(QStringLiteral("PDForge Worker"));
     QCoreApplication::setApplicationVersion(QStringLiteral(OFFLINE_PDF_VERSION));
 
     const QStringList arguments = application.arguments();
@@ -96,11 +101,12 @@ int main(int argc, char *argv[])
             }
             return 0;
         }
-        writeDiagnostic(QStringLiteral("Usage: offline-pdf-worker [--self-test]"));
+        writeDiagnostic(QStringLiteral("Usage: pdforge-worker [--self-test]"));
         return 2;
     }
 
     offlinepdf::worker::PdfiumLibrary pdfium;
+    offlinepdf::worker::PdfiumDocument document;
 
     const int flags = fcntl(STDIN_FILENO, F_GETFL);
     if (flags == -1 || fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) == -1) {
@@ -173,12 +179,114 @@ int main(int argc, char *argv[])
                 offlinepdf::protocol::encodeJsonObject(QJsonObject{}),
             });
             return;
+        case MessageType::OpenDocument: {
+            if (!handshakeComplete) {
+                sendError(frame.requestId, QStringLiteral("handshake_required"),
+                          QStringLiteral("Handshake is required before other requests"));
+                return;
+            }
+            if (document.isOpen()) {
+                sendError(frame.requestId, QStringLiteral("document_already_open"),
+                          QStringLiteral("Close the current document before opening another."));
+                return;
+            }
+
+            QString path;
+            QString parseError;
+            if (!offlinepdf::protocol::parseOpenDocumentPayload(frame.payload, path,
+                                                                &parseError)) {
+                sendError(frame.requestId, QStringLiteral("invalid_payload"), parseError);
+                return;
+            }
+
+            offlinepdf::protocol::DocumentMetadata metadata;
+            QString errorCode;
+            QString errorMessage;
+            if (!document.open(path, &metadata, &errorCode, &errorMessage)) {
+                sendError(frame.requestId, errorCode, errorMessage);
+                return;
+            }
+
+            const QByteArray metadataPayload =
+                offlinepdf::protocol::documentMetadataPayload(metadata);
+            if (metadataPayload.size() > offlinepdf::protocol::kMaxJsonPayload) {
+                document.close();
+                sendError(frame.requestId, QStringLiteral("resource_limit"),
+                          QStringLiteral("The document contains too many pages for its metadata."));
+                return;
+            }
+
+            sendFrame(Frame{
+                offlinepdf::protocol::kVersion,
+                MessageType::DocumentMetadata,
+                frame.requestId,
+                metadataPayload,
+            });
+            return;
+        }
+        case MessageType::CloseDocument:
+            if (!handshakeComplete) {
+                sendError(frame.requestId, QStringLiteral("handshake_required"),
+                          QStringLiteral("Handshake is required before other requests"));
+                return;
+            }
+            if (!document.isOpen()) {
+                sendError(frame.requestId, QStringLiteral("no_document_open"),
+                          QStringLiteral("No document is open."));
+                return;
+            }
+            document.close();
+            sendFrame(Frame{
+                offlinepdf::protocol::kVersion,
+                MessageType::DocumentClosed,
+                frame.requestId,
+                {},
+            });
+            return;
+        case MessageType::RenderPage: {
+            if (!handshakeComplete) {
+                sendError(frame.requestId, QStringLiteral("handshake_required"),
+                          QStringLiteral("Handshake is required before other requests"));
+                return;
+            }
+            if (!document.isOpen()) {
+                sendError(frame.requestId, QStringLiteral("no_document_open"),
+                          QStringLiteral("No document is open."));
+                return;
+            }
+
+            offlinepdf::protocol::RenderPageRequest request;
+            QString parseError;
+            if (!offlinepdf::protocol::parseRenderPagePayload(frame.payload, request,
+                                                              &parseError)) {
+                sendError(frame.requestId, QStringLiteral("invalid_payload"), parseError);
+                return;
+            }
+
+            QByteArray imagePayload;
+            QString errorCode;
+            QString errorMessage;
+            if (!document.renderPage(request.pageIndex, request.maxWidth, request.maxHeight,
+                                     &imagePayload, &errorCode, &errorMessage)) {
+                sendError(frame.requestId, errorCode, errorMessage);
+                return;
+            }
+
+            sendFrame(Frame{
+                offlinepdf::protocol::kVersion,
+                MessageType::RenderedPage,
+                frame.requestId,
+                imagePayload,
+            });
+            return;
+        }
         case MessageType::Shutdown:
             if (!handshakeComplete) {
                 sendError(frame.requestId, QStringLiteral("handshake_required"),
                           QStringLiteral("Handshake is required before other requests"));
                 return;
             }
+            document.close();
             sendFrame(Frame{
                 offlinepdf::protocol::kVersion,
                 MessageType::ShutdownAck,

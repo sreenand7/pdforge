@@ -8,7 +8,7 @@ Tests use Qt Test and run through CTest. Each implementation task adds tests for
 
 Cover logic that does not need a real PDF:
 
-- protocol encoding, bounds checks, request identifiers, and malformed messages;
+- protocol encoding, bounds checks, request identifiers, malformed messages, and render request/response payload validation;
 - worker lifecycle and error mapping;
 - page geometry, zoom, fit calculations, and tile selection;
 - coordinate conversion, including rotation and fractional display scaling;
@@ -21,10 +21,11 @@ Cover logic that does not need a real PDF:
 Use the real worker executable and generated fixtures:
 
 - handshake, version mismatch, orderly shutdown, crashes, and timeouts;
-- PDFium library initialization, loading a generated in-memory PDF, page count, page dimensions, and a rendered bitmap pixel check through `offline-pdf-worker --self-test` (CTest target `pdfium-smoke`);
-- opening documents, page counts, page sizes, and typed errors;
-- rendering pages and clipped tiles, pixel limits, and invalid page requests;
-- concurrent or repeated requests, cancellation, and stale responses;
+- PDFium library initialization, loading a generated in-memory PDF, page count, page dimensions, and a rendered bitmap pixel check through `pdforge-worker --self-test` (CTest target `pdfium-smoke`);
+- opening documents, page counts, page sizes, close/reopen lifecycle, duplicate-open rejection, and distinct typed errors for missing/unreadable files, malformed PDFs, password-protected documents, and unsupported security;
+- rendering the first page, pixel dimensions and BGRA pixel values, pages with different dimensions, aspect-ratio scaling, invalid page indices, rendering without an open document, invalid render payloads, dimension/pixel resource limits, and closing while a render is pending;
+- stale render results after close or replacement in the client and UI;
+- future tile rendering, caching, cancellation, and repeated-request coalescing;
 - oversized messages and malformed worker output;
 - save and reopen behavior for every supported edit.
 
@@ -36,7 +37,7 @@ Before release, run `./scripts/generate-third-party-notices.py --check` after bu
 
 ### UI tests
 
-Run widget tests offscreen through Qt Test. Cover the empty state, open dialog integration where practical, page navigation, zoom controls, focus and shortcuts, loading state, and error presentation.
+Run widget tests offscreen through Qt Test. Cover the empty state, document action states, opening through the file-open dialog path where practical, metadata display, automatic first-page display with preserved aspect ratio, pixel content after replacement without stale output, close/reopen behavior, loading state, and distinct open and render error presentation. The render-error test uses the fixture worker with a controlled failure mode.
 
 ### Manual checks
 

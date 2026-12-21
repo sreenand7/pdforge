@@ -19,6 +19,9 @@ public:
 
     bool start();
     quint64 ping();
+    quint64 openDocument(const QString &path);
+    quint64 closeDocument();
+    quint64 renderPage(int pageIndex, int maxWidth, int maxHeight);
     bool shutdown();
 
     bool isReady() const;
@@ -28,6 +31,12 @@ public:
 signals:
     void ready();
     void pongReceived(quint64 requestId);
+    void documentOpened(quint64 requestId,
+                        const offlinepdf::protocol::DocumentMetadata &metadata);
+    void documentClosed(quint64 requestId);
+    void documentError(quint64 requestId, const QString &code, const QString &message);
+    void pageRendered(quint64 requestId, offlinepdf::protocol::RenderedImage image);
+    void renderError(quint64 requestId, const QString &code, const QString &message);
     void errorOccurred(const QString &message);
     void stopped();
 
@@ -42,7 +51,7 @@ private:
 
     void sendHandshake();
     void handleReadyRead();
-    void handleFrame(const offlinepdf::protocol::Frame &frame);
+    void handleFrame(offlinepdf::protocol::Frame frame);
     void handleProcessFinished(int exitCode, QProcess::ExitStatus exitStatus);
     void handleFailedToStart();
     void fail(const QString &message);
@@ -59,6 +68,9 @@ private:
     bool shutdownAcknowledged_ = false;
     bool inFinishedHandler_ = false;
     QSet<quint64> pendingPings_;
+    QSet<quint64> pendingOpenRequests_;
+    QSet<quint64> pendingCloseRequests_;
+    QSet<quint64> pendingRenderRequests_;
     QTimer handshakeTimer_;
     QTimer shutdownTimer_;
 };

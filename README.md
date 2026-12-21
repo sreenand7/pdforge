@@ -1,10 +1,10 @@
-# Offline PDF
+# PDForge
 
-A PDF viewer and editor for Linux desktops. Core reading and editing features are designed to work without a network connection.
+PDForge is a PDF viewer and editor for Linux desktops. Core reading and editing features are designed to work without a network connection.
 
 The initial desktop target is Fedora KDE Plasma, with portability to other Linux desktops as a goal.
 
-**Status:** Phase 1 is in progress. Features are listed as available only after code and tests exist.
+**Status:** Phase 1 is in progress. Opening ordinary unencrypted PDFs, displaying the first page through the isolated PDFium worker, and closing documents with clear error reporting are implemented; page navigation and zoom are next. Features are listed as available only after code and tests exist.
 
 ## Technology
 
@@ -48,10 +48,10 @@ The pinned PDFium static library and public headers are built separately from th
 cmake --preset debug
 cmake --build --preset debug
 ctest --preset debug
-./build/debug/bin/offline-pdf
+./build/debug/bin/pdforge
 ```
 
-If the staged library is elsewhere, set `OFFLINE_PDF_PDFIUM_ROOT` when configuring, or override `OFFLINE_PDF_PDFIUM_LIBRARY` and `OFFLINE_PDF_PDFIUM_INCLUDE_DIR`. For Release builds, use the `release` preset. The test suite uses Qt's offscreen platform and does not require a display; the `pdfium-smoke` test runs the worker's non-GUI self-test against a generated PDF.
+PDForge starts `pdforge-worker` from the same directory as the application executable to parse documents and render pages. If the staged library is elsewhere, set `OFFLINE_PDF_PDFIUM_ROOT` when configuring, or override `OFFLINE_PDF_PDFIUM_LIBRARY` and `OFFLINE_PDF_PDFIUM_INCLUDE_DIR`. For Release builds, use the `release` preset. The test suite uses Qt's offscreen platform and does not require a display; the `pdfium-smoke` test runs the worker's non-GUI self-test against a generated PDF.
 
 Regenerate the license notices after changing the PDFium pin or build configuration:
 

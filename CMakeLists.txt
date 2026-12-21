@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(OfflinePdf VERSION 0.1.0 LANGUAGES CXX)
+project(PDForge VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -33,8 +33,8 @@ if(NOT EXISTS "${OFFLINE_PDF_PDFIUM_INCLUDE_DIR}/fpdfview.h")
         "Run scripts/build-pdfium.sh first, or set OFFLINE_PDF_PDFIUM_ROOT.")
 endif()
 
-add_library(offline-pdf-pdfium STATIC IMPORTED GLOBAL)
-set_target_properties(offline-pdf-pdfium PROPERTIES
+add_library(pdforge-pdfium STATIC IMPORTED GLOBAL)
+set_target_properties(pdforge-pdfium PROPERTIES
     IMPORTED_LOCATION "${OFFLINE_PDF_PDFIUM_LIBRARY}"
     INTERFACE_INCLUDE_DIRECTORIES "${OFFLINE_PDF_PDFIUM_INCLUDE_DIR}"
 )

@@ -5,6 +5,8 @@
 #include <QJsonObject>
 #include <QProcess>
 
+#include <utility>
+
 namespace protocol = offlinepdf::protocol;
 
 namespace {
@@ -31,9 +33,11 @@ WorkerClient::WorkerClient(const QString &workerProgram, QObject *parent)
     : QObject(parent)
     , workerProgram_(workerProgram.isEmpty()
                          ? QDir(QCoreApplication::applicationDirPath())
-                               .filePath(QStringLiteral("offline-pdf-worker"))
+                               .filePath(QStringLiteral("pdforge-worker"))
                          : workerProgram)
 {
+    qRegisterMetaType<protocol::DocumentMetadata>("offlinepdf::protocol::DocumentMetadata");
+    qRegisterMetaType<protocol::RenderedImage>("offlinepdf::protocol::RenderedImage");
     handshakeTimer_.setSingleShot(true);
     shutdownTimer_.setSingleShot(true);
 
@@ -69,6 +73,9 @@ bool WorkerClient::start()
 
     reader_.clear();
     pendingPings_.clear();
+    pendingOpenRequests_.clear();
+    pendingCloseRequests_.clear();
+    pendingRenderRequests_.clear();
     nextRequestId_ = 1;
     handshakeRequestId_ = 0;
     shutdownRequestId_ = 0;
@@ -108,6 +115,57 @@ quint64 WorkerClient::ping()
     pendingPings_.insert(requestId);
     if (!writeFrame(protocol::Frame{protocol::kVersion, protocol::MessageType::Ping, requestId, {}})) {
         pendingPings_.remove(requestId);
+        return 0;
+    }
+    return requestId;
+}
+
+quint64 WorkerClient::openDocument(const QString &path)
+{
+    if (state_ != State::Ready || process_ == nullptr || path.isEmpty()) {
+        return 0;
+    }
+
+    const quint64 requestId = nextRequestId_++;
+    pendingOpenRequests_.insert(requestId);
+    if (!writeFrame(protocol::Frame{
+            protocol::kVersion, protocol::MessageType::OpenDocument, requestId,
+            protocol::openDocumentPayload(path)})) {
+        pendingOpenRequests_.remove(requestId);
+        return 0;
+    }
+    return requestId;
+}
+
+quint64 WorkerClient::closeDocument()
+{
+    if (state_ != State::Ready || process_ == nullptr) {
+        return 0;
+    }
+
+    const quint64 requestId = nextRequestId_++;
+    pendingCloseRequests_.insert(requestId);
+    if (!writeFrame(protocol::Frame{
+            protocol::kVersion, protocol::MessageType::CloseDocument, requestId, {}})) {
+        pendingCloseRequests_.remove(requestId);
+        return 0;
+    }
+    return requestId;
+}
+
+quint64 WorkerClient::renderPage(int pageIndex, int maxWidth, int maxHeight)
+{
+    if (state_ != State::Ready || process_ == nullptr) {
+        return 0;
+    }
+
+    const protocol::RenderPageRequest request{pageIndex, maxWidth, maxHeight};
+    const quint64 requestId = nextRequestId_++;
+    pendingRenderRequests_.insert(requestId);
+    if (!writeFrame(protocol::Frame{
+            protocol::kVersion, protocol::MessageType::RenderPage, requestId,
+            protocol::renderPagePayload(request)})) {
+        pendingRenderRequests_.remove(requestId);
         return 0;
     }
     return requestId;
@@ -190,14 +248,14 @@ void WorkerClient::handleReadyRead()
             return;
         }
 
-        handleFrame(frame);
+        handleFrame(std::move(frame));
         if (process_ == nullptr || state_ == State::Aborting) {
             return;
         }
     }
 }
 
-void WorkerClient::handleFrame(const protocol::Frame &frame)
+void WorkerClient::handleFrame(protocol::Frame frame)
 {
     if (frame.version != protocol::kVersion) {
         fail(QStringLiteral("Incompatible worker protocol version"));
@@ -239,10 +297,72 @@ void WorkerClient::handleFrame(const protocol::Frame &frame)
         }
         emit pongReceived(frame.requestId);
         return;
+    case protocol::MessageType::DocumentMetadata: {
+        if (state_ != State::Ready || !pendingOpenRequests_.remove(frame.requestId)) {
+            fail(QStringLiteral("Unexpected document metadata response from worker"));
+            return;
+        }
+
+        protocol::DocumentMetadata metadata;
+        QString error;
+        if (!protocol::parseDocumentMetadataPayload(frame.payload, metadata, &error)) {
+            fail(QStringLiteral("Invalid document metadata: %1").arg(error));
+            return;
+        }
+
+        emit documentOpened(frame.requestId, metadata);
+        return;
+    }
+    case protocol::MessageType::DocumentClosed:
+        if (state_ != State::Ready || !pendingCloseRequests_.remove(frame.requestId)) {
+            fail(QStringLiteral("Unexpected document close response from worker"));
+            return;
+        }
+        emit documentClosed(frame.requestId);
+        return;
+    case protocol::MessageType::RenderedPage: {
+        if (state_ != State::Ready) {
+            if (state_ == State::Stopping && pendingRenderRequests_.remove(frame.requestId)) {
+                return;
+            }
+            fail(QStringLiteral("Unexpected rendered page response from worker"));
+            return;
+        }
+        if (!pendingRenderRequests_.remove(frame.requestId)) {
+            fail(QStringLiteral("Unexpected rendered page response from worker"));
+            return;
+        }
+
+        protocol::RenderedImage image;
+        QString error;
+        if (!protocol::parseRenderedPagePayload(std::move(frame.payload), image, &error)) {
+            fail(QStringLiteral("Invalid rendered page: %1").arg(error));
+            return;
+        }
+
+        emit pageRendered(frame.requestId, std::move(image));
+        return;
+    }
     case protocol::MessageType::Error: {
         QString code = QStringLiteral("unknown");
         QString message = QStringLiteral("Worker reported an error");
         protocol::parseErrorPayload(frame.payload, code, message);
+        if (state_ == State::Ready) {
+            const bool wasOpen = pendingOpenRequests_.remove(frame.requestId);
+            const bool wasClose = pendingCloseRequests_.remove(frame.requestId);
+            const bool wasRender = pendingRenderRequests_.remove(frame.requestId);
+            if (wasOpen || wasClose) {
+                emit documentError(frame.requestId, code, message);
+                return;
+            }
+            if (wasRender) {
+                emit renderError(frame.requestId, code, message);
+                return;
+            }
+        }
+        if (state_ == State::Stopping && pendingRenderRequests_.remove(frame.requestId)) {
+            return;
+        }
         fail(QStringLiteral("Worker error (%1): %2").arg(code, message));
         return;
     }
@@ -318,6 +438,9 @@ void WorkerClient::fail(const QString &message)
     handshakeTimer_.stop();
     shutdownTimer_.stop();
     pendingPings_.clear();
+    pendingOpenRequests_.clear();
+    pendingCloseRequests_.clear();
+    pendingRenderRequests_.clear();
     emit errorOccurred(message);
     state_ = State::Aborting;
 
@@ -363,6 +486,9 @@ void WorkerClient::cleanupProcess()
     handshakeTimer_.stop();
     shutdownTimer_.stop();
     pendingPings_.clear();
+    pendingOpenRequests_.clear();
+    pendingCloseRequests_.clear();
+    pendingRenderRequests_.clear();
 
     if (process_ != nullptr) {
         process_->disconnect(this);

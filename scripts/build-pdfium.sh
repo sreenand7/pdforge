@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Fetch the pinned PDFium sources and build the static library used by the
-# offline-pdf-worker process. All fetched sources and build outputs stay under
+# pdforge-worker process. All fetched sources and build outputs stay under
 # the ignored build/ directory.
 
 set -euo pipefail
@@ -86,7 +86,7 @@ fi
 
 mkdir -p "${OUT_DIR}"
 cat > "${OUT_DIR}/args.gn" <<'EOF'
-# Pinned build configuration for offline-pdf-worker.
+# Pinned build configuration for pdforge-worker.
 #
 # Compile with the bundled Chromium Clang, but use the host libstdc++ ABI and
 # GNU ld instead of Chromium's custom libc++, sysroot, LLD, GLib, or allocator

@@ -4,7 +4,7 @@ This file is the project-wide source of truth for coding agents working in this 
 
 ## Project summary
 
-Offline PDF is an offline-first PDF viewer and editor for Linux, initially targeting Fedora KDE Plasma. It is an open-source project licensed under Apache-2.0. The user directs product decisions and reviews work; coding agents implement approved tasks.
+PDForge is an offline-first PDF viewer and editor for Linux, initially targeting Fedora KDE Plasma. It is an open-source project licensed under Apache-2.0. The user directs product decisions and reviews work; coding agents implement approved tasks.
 
 ## Read before making changes
 

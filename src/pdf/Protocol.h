@@ -1,7 +1,10 @@
 #pragma once
 
 #include <QByteArray>
+#include <QByteArrayView>
 #include <QJsonObject>
+#include <QList>
+#include <QMetaType>
 #include <QString>
 
 #include <optional>
@@ -12,6 +15,12 @@ inline constexpr quint16 kVersion = 1;
 inline constexpr quint32 kMaxFramePayload = 64U * 1024U * 1024U;
 inline constexpr qsizetype kMaxJsonPayload = 1024 * 1024;
 inline constexpr qsizetype kHeaderSize = 20;
+inline constexpr int kMaxDocumentPages = 50000;
+inline constexpr int kMaxRenderDimension = 4096;
+inline constexpr int kMaxRenderPixels = 8 * 1024 * 1024;
+inline constexpr qsizetype kMaxRenderPixelBytes =
+    static_cast<qsizetype>(kMaxRenderPixels) * 4;
+inline constexpr qsizetype kRenderedPageHeaderSize = 24;
 
 enum class MessageType : quint16 {
     Handshake = 1,
@@ -21,6 +30,41 @@ enum class MessageType : quint16 {
     Shutdown = 5,
     ShutdownAck = 6,
     Error = 7,
+    OpenDocument = 8,
+    DocumentMetadata = 9,
+    CloseDocument = 10,
+    DocumentClosed = 11,
+    RenderPage = 12,
+    RenderedPage = 13,
+};
+
+enum class PixelFormat : quint8 {
+    Bgra8888 = 1,
+};
+
+struct PageSize {
+    double width = 0.0;
+    double height = 0.0;
+};
+
+struct DocumentMetadata {
+    int pageCount = 0;
+    QList<PageSize> pages;
+};
+
+struct RenderPageRequest {
+    int pageIndex = 0;
+    int maxWidth = 0;
+    int maxHeight = 0;
+};
+
+struct RenderedImage {
+    int pageIndex = 0;
+    int width = 0;
+    int height = 0;
+    int stride = 0;
+    PixelFormat format = PixelFormat::Bgra8888;
+    QByteArray pixels;
 };
 
 struct Frame {
@@ -31,6 +75,7 @@ struct Frame {
 };
 
 std::optional<QByteArray> encodeFrame(const Frame &frame);
+std::optional<QByteArray> encodeFrameHeader(const Frame &frame);
 
 class FrameReader
 {
@@ -55,4 +100,22 @@ bool decodeJsonObject(const QByteArray &payload, QJsonObject &object, QString *e
 QByteArray errorPayload(const QString &code, const QString &message);
 bool parseErrorPayload(const QByteArray &payload, QString &code, QString &message);
 
+QByteArray openDocumentPayload(const QString &path);
+bool parseOpenDocumentPayload(const QByteArray &payload, QString &path, QString *error = nullptr);
+QByteArray documentMetadataPayload(const DocumentMetadata &metadata);
+bool parseDocumentMetadataPayload(const QByteArray &payload, DocumentMetadata &metadata,
+                                  QString *error = nullptr);
+
+QByteArray renderPagePayload(const RenderPageRequest &request);
+bool parseRenderPagePayload(const QByteArray &payload, RenderPageRequest &request,
+                            QString *error = nullptr);
+std::optional<QByteArray> renderedPagePayload(const RenderedImage &image);
+std::optional<QByteArray> renderedPagePayload(int pageIndex, int width, int height, int stride,
+                                              PixelFormat format, QByteArrayView pixels);
+bool parseRenderedPagePayload(QByteArray payload, RenderedImage &image,
+                              QString *error = nullptr);
+
 } // namespace offlinepdf::protocol
+
+Q_DECLARE_METATYPE(offlinepdf::protocol::DocumentMetadata)
+Q_DECLARE_METATYPE(offlinepdf::protocol::RenderedImage)

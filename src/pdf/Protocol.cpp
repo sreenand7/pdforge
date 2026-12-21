@@ -1,10 +1,14 @@
 #include "pdf/Protocol.h"
 
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <QtEndian>
 
+#include <cmath>
 #include <cstring>
+#include <limits>
+#include <utility>
 
 namespace offlinepdf::protocol {
 
@@ -51,19 +55,31 @@ void setError(QString *error, const QString &message)
 
 } // namespace
 
-std::optional<QByteArray> encodeFrame(const Frame &frame)
+std::optional<QByteArray> encodeFrameHeader(const Frame &frame)
 {
     if (frame.payload.size() < 0
         || static_cast<quint64>(frame.payload.size()) > kMaxFramePayload) {
         return std::nullopt;
     }
 
+    QByteArray header(kHeaderSize, Qt::Uninitialized);
+    std::memcpy(header.data(), kMagic, sizeof(kMagic));
+    writeU16(header.data() + 4, frame.version);
+    writeU16(header.data() + 6, static_cast<quint16>(frame.type));
+    writeU64(header.data() + 8, frame.requestId);
+    writeU32(header.data() + 16, static_cast<quint32>(frame.payload.size()));
+    return header;
+}
+
+std::optional<QByteArray> encodeFrame(const Frame &frame)
+{
+    const std::optional<QByteArray> header = encodeFrameHeader(frame);
+    if (!header.has_value()) {
+        return std::nullopt;
+    }
+
     QByteArray encoded(kHeaderSize + frame.payload.size(), Qt::Uninitialized);
-    std::memcpy(encoded.data(), kMagic, sizeof(kMagic));
-    writeU16(encoded.data() + 4, frame.version);
-    writeU16(encoded.data() + 6, static_cast<quint16>(frame.type));
-    writeU64(encoded.data() + 8, frame.requestId);
-    writeU32(encoded.data() + 16, static_cast<quint32>(frame.payload.size()));
+    std::memcpy(encoded.data(), header->constData(), kHeaderSize);
     std::memcpy(encoded.data() + kHeaderSize, frame.payload.constData(), frame.payload.size());
     return encoded;
 }
@@ -163,6 +179,295 @@ bool parseErrorPayload(const QByteArray &payload, QString &code, QString &messag
 
     code = codeValue.toString();
     message = messageValue.toString();
+    return true;
+}
+
+QByteArray openDocumentPayload(const QString &path)
+{
+    return encodeJsonObject(QJsonObject{
+        {QStringLiteral("path"), path},
+    });
+}
+
+bool parseOpenDocumentPayload(const QByteArray &payload, QString &path, QString *error)
+{
+    QJsonObject object;
+    if (!decodeJsonObject(payload, object, error)) {
+        return false;
+    }
+
+    const QJsonValue pathValue = object.value(QStringLiteral("path"));
+    if (!pathValue.isString()) {
+        setError(error, QStringLiteral("OpenDocument payload requires a string path"));
+        return false;
+    }
+
+    const QString decodedPath = pathValue.toString();
+    if (decodedPath.isEmpty()) {
+        setError(error, QStringLiteral("Document path is empty"));
+        return false;
+    }
+    if (decodedPath.contains(QChar('\0'))) {
+        setError(error, QStringLiteral("Document path contains a null character"));
+        return false;
+    }
+
+    path = decodedPath;
+    return true;
+}
+
+QByteArray documentMetadataPayload(const DocumentMetadata &metadata)
+{
+    QJsonArray pages;
+    for (const PageSize &page : metadata.pages) {
+        pages.append(QJsonObject{
+            {QStringLiteral("width"), page.width},
+            {QStringLiteral("height"), page.height},
+        });
+    }
+
+    return encodeJsonObject(QJsonObject{
+        {QStringLiteral("pageCount"), metadata.pageCount},
+        {QStringLiteral("pages"), pages},
+    });
+}
+
+bool parseDocumentMetadataPayload(const QByteArray &payload, DocumentMetadata &metadata,
+                                  QString *error)
+{
+    QJsonObject object;
+    if (!decodeJsonObject(payload, object, error)) {
+        return false;
+    }
+
+    const QJsonValue pageCountValue = object.value(QStringLiteral("pageCount"));
+    if (!pageCountValue.isDouble()) {
+        setError(error, QStringLiteral("Document metadata requires a pageCount"));
+        return false;
+    }
+
+    const double rawPageCount = pageCountValue.toDouble();
+    if (!std::isfinite(rawPageCount) || rawPageCount < 0.0
+        || rawPageCount > static_cast<double>(std::numeric_limits<int>::max())
+        || std::floor(rawPageCount) != rawPageCount) {
+        setError(error, QStringLiteral("Document metadata has an invalid pageCount"));
+        return false;
+    }
+    if (rawPageCount > static_cast<double>(kMaxDocumentPages)) {
+        setError(error, QStringLiteral("Document metadata exceeds the page count limit"));
+        return false;
+    }
+
+    const QJsonValue pagesValue = object.value(QStringLiteral("pages"));
+    if (!pagesValue.isArray()) {
+        setError(error, QStringLiteral("Document metadata requires a pages array"));
+        return false;
+    }
+
+    const QJsonArray pagesArray = pagesValue.toArray();
+    if (pagesArray.size() != static_cast<qsizetype>(rawPageCount)) {
+        setError(error, QStringLiteral("Document metadata page count does not match pages"));
+        return false;
+    }
+
+    DocumentMetadata parsed;
+    parsed.pageCount = static_cast<int>(rawPageCount);
+    parsed.pages.reserve(pagesArray.size());
+    for (const QJsonValue &pageValue : pagesArray) {
+        if (!pageValue.isObject()) {
+            setError(error, QStringLiteral("Document page metadata must be an object"));
+            return false;
+        }
+
+        const QJsonObject pageObject = pageValue.toObject();
+        const QJsonValue widthValue = pageObject.value(QStringLiteral("width"));
+        const QJsonValue heightValue = pageObject.value(QStringLiteral("height"));
+        if (!widthValue.isDouble() || !heightValue.isDouble()) {
+            setError(error, QStringLiteral("Document page metadata requires numeric dimensions"));
+            return false;
+        }
+
+        const double width = widthValue.toDouble();
+        const double height = heightValue.toDouble();
+        if (!std::isfinite(width) || !std::isfinite(height) || width <= 0.0 || height <= 0.0) {
+            setError(error, QStringLiteral("Document page dimensions must be positive"));
+            return false;
+        }
+
+        parsed.pages.append(PageSize{width, height});
+    }
+
+    metadata = parsed;
+    return true;
+}
+
+namespace {
+
+bool readJsonInteger(const QJsonObject &object, const QString &key, int &value,
+                     QString *error)
+{
+    const QJsonValue jsonValue = object.value(key);
+    if (!jsonValue.isDouble()) {
+        setError(error, QStringLiteral("Render request requires numeric %1").arg(key));
+        return false;
+    }
+
+    const double rawValue = jsonValue.toDouble();
+    if (!std::isfinite(rawValue)
+        || rawValue < static_cast<double>(std::numeric_limits<int>::min())
+        || rawValue > static_cast<double>(std::numeric_limits<int>::max())
+        || std::floor(rawValue) != rawValue) {
+        setError(error, QStringLiteral("Render request has an invalid %1").arg(key));
+        return false;
+    }
+
+    value = static_cast<int>(rawValue);
+    return true;
+}
+
+bool validateRenderedPage(int pageIndex, int width, int height, int stride, PixelFormat format,
+                          qsizetype pixelBytes, QString *error)
+{
+    if (pageIndex < 0) {
+        setError(error, QStringLiteral("Rendered page has an invalid page index"));
+        return false;
+    }
+    if (width <= 0 || height <= 0
+        || width > kMaxRenderDimension || height > kMaxRenderDimension) {
+        setError(error, QStringLiteral("Rendered page dimensions are out of range"));
+        return false;
+    }
+    if (static_cast<qint64>(width) * height > kMaxRenderPixels) {
+        setError(error, QStringLiteral("Rendered page exceeds the pixel limit"));
+        return false;
+    }
+    if (format != PixelFormat::Bgra8888) {
+        setError(error, QStringLiteral("Rendered page uses an unsupported pixel format"));
+        return false;
+    }
+    if (stride <= 0 || static_cast<qint64>(stride) < static_cast<qint64>(width) * 4) {
+        setError(error, QStringLiteral("Rendered page stride is invalid"));
+        return false;
+    }
+
+    const qint64 expectedBytes = static_cast<qint64>(stride) * height;
+    if (expectedBytes > kMaxRenderPixelBytes
+        || expectedBytes > static_cast<qint64>(kMaxFramePayload - kRenderedPageHeaderSize)
+        || pixelBytes != expectedBytes) {
+        setError(error, QStringLiteral("Rendered page buffer size is invalid"));
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+QByteArray renderPagePayload(const RenderPageRequest &request)
+{
+    return encodeJsonObject(QJsonObject{
+        {QStringLiteral("pageIndex"), request.pageIndex},
+        {QStringLiteral("maxWidth"), request.maxWidth},
+        {QStringLiteral("maxHeight"), request.maxHeight},
+    });
+}
+
+bool parseRenderPagePayload(const QByteArray &payload, RenderPageRequest &request,
+                            QString *error)
+{
+    QJsonObject object;
+    if (!decodeJsonObject(payload, object, error)) {
+        return false;
+    }
+
+    RenderPageRequest parsed;
+    if (!readJsonInteger(object, QStringLiteral("pageIndex"), parsed.pageIndex, error)
+        || !readJsonInteger(object, QStringLiteral("maxWidth"), parsed.maxWidth, error)
+        || !readJsonInteger(object, QStringLiteral("maxHeight"), parsed.maxHeight, error)) {
+        return false;
+    }
+    if (parsed.maxWidth <= 0 || parsed.maxHeight <= 0) {
+        setError(error, QStringLiteral("Render request dimensions must be positive"));
+        return false;
+    }
+
+    request = parsed;
+    return true;
+}
+
+std::optional<QByteArray> renderedPagePayload(const RenderedImage &image)
+{
+    return renderedPagePayload(image.pageIndex, image.width, image.height, image.stride,
+                               image.format, QByteArrayView(image.pixels));
+}
+
+std::optional<QByteArray> renderedPagePayload(int pageIndex, int width, int height, int stride,
+                                              PixelFormat format, QByteArrayView pixels)
+{
+    if (!validateRenderedPage(pageIndex, width, height, stride, format, pixels.size(), nullptr)) {
+        return std::nullopt;
+    }
+
+    QByteArray payload(kRenderedPageHeaderSize + pixels.size(), Qt::Uninitialized);
+    std::memcpy(payload.data(), "IMG1", 4);
+    payload[4] = static_cast<char>(format);
+    payload[5] = 0;
+    payload[6] = 0;
+    payload[7] = 0;
+    writeU32(payload.data() + 8, static_cast<quint32>(pageIndex));
+    writeU32(payload.data() + 12, static_cast<quint32>(width));
+    writeU32(payload.data() + 16, static_cast<quint32>(height));
+    writeU32(payload.data() + 20, static_cast<quint32>(stride));
+    std::memcpy(payload.data() + kRenderedPageHeaderSize, pixels.data(),
+                static_cast<size_t>(pixels.size()));
+    return payload;
+}
+
+bool parseRenderedPagePayload(QByteArray payload, RenderedImage &image, QString *error)
+{
+    if (payload.size() < kRenderedPageHeaderSize) {
+        setError(error, QStringLiteral("Rendered page payload is too short"));
+        return false;
+    }
+    if (std::memcmp(payload.constData(), "IMG1", 4) != 0) {
+        setError(error, QStringLiteral("Rendered page payload has an invalid header"));
+        return false;
+    }
+    if (payload.at(5) != 0 || payload.at(6) != 0 || payload.at(7) != 0) {
+        setError(error, QStringLiteral("Rendered page payload has invalid reserved bytes"));
+        return false;
+    }
+
+    const auto rawFormat = static_cast<quint8>(payload.at(4));
+    const quint32 rawPageIndex = readU32(payload.constData() + 8);
+    const quint32 rawWidth = readU32(payload.constData() + 12);
+    const quint32 rawHeight = readU32(payload.constData() + 16);
+    const quint32 rawStride = readU32(payload.constData() + 20);
+    if (rawFormat != static_cast<quint8>(PixelFormat::Bgra8888)) {
+        setError(error, QStringLiteral("Rendered page uses an unsupported pixel format"));
+        return false;
+    }
+    if (rawPageIndex > static_cast<quint32>(std::numeric_limits<int>::max())
+        || rawWidth > static_cast<quint32>(std::numeric_limits<int>::max())
+        || rawHeight > static_cast<quint32>(std::numeric_limits<int>::max())
+        || rawStride > static_cast<quint32>(std::numeric_limits<int>::max())) {
+        setError(error, QStringLiteral("Rendered page header is out of range"));
+        return false;
+    }
+
+    RenderedImage parsed;
+    parsed.pageIndex = static_cast<int>(rawPageIndex);
+    parsed.width = static_cast<int>(rawWidth);
+    parsed.height = static_cast<int>(rawHeight);
+    parsed.stride = static_cast<int>(rawStride);
+    parsed.format = PixelFormat::Bgra8888;
+    if (!validateRenderedPage(parsed.pageIndex, parsed.width, parsed.height, parsed.stride,
+                              parsed.format, payload.size() - kRenderedPageHeaderSize, error)) {
+        return false;
+    }
+
+    payload.remove(0, kRenderedPageHeaderSize);
+    parsed.pixels = std::move(payload);
+    image = std::move(parsed);
     return true;
 }
 

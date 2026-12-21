@@ -34,7 +34,8 @@
 
 ## Naming
 
-- Types and namespaces: `PascalCase` as appropriate; project namespace `offlinepdf`.
+- Application name and user-facing text: `PDForge`.
+- Types and namespaces: `PascalCase` as appropriate; internal project namespace `offlinepdf`.
 - Functions and variables: `camelCase`.
 - Constants: `kCamelCase`.
 - Files match their primary class or responsibility.

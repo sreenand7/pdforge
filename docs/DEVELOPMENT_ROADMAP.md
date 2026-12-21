@@ -19,8 +19,8 @@ Research and decisions are recorded in `docs/research/PHASE_0_RESEARCH.md` and `
 - [x] Worker executable and versioned protocol.
 - [x] Worker handshake, shutdown, crash detection, and restart.
 - [x] Pinned PDFium build and smoke test.
-- [ ] Open a PDF through a file dialog and report common errors.
-- [ ] Display the first page through the worker.
+- [x] Open and close a PDF through a file dialog, display page metadata, and report common errors.
+- [x] Display the first page through the worker.
 - [ ] Previous/next page navigation and page jump.
 - [ ] Zoom controls and fit modes.
 - [ ] Bounded cache, request coalescing, stale-result discard, and tiles where needed.

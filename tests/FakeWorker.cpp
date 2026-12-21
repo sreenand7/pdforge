@@ -39,9 +39,8 @@ bool writeFrame(const Frame &frame)
         && writeAll(STDOUT_FILENO, encoded->constData(), encoded->size());
 }
 
-std::optional<Frame> readFrame()
+std::optional<Frame> readFrame(FrameReader &reader)
 {
-    FrameReader reader;
     std::array<char, 4096> buffer{};
 
     for (;;) {
@@ -67,6 +66,12 @@ std::optional<Frame> readFrame()
             return std::nullopt;
         }
     }
+}
+
+std::optional<Frame> readFrame()
+{
+    FrameReader reader;
+    return readFrame(reader);
 }
 
 void sleepUntilKilled()
@@ -135,6 +140,64 @@ int main()
                 QStringLiteral("handshake_rejected"), QStringLiteral("Fixture rejected handshake")),
         });
         sleepUntilKilled();
+    }
+
+    if (mode == QStringLiteral("render_error")) {
+        writeFrame(Frame{
+            offlinepdf::protocol::kVersion,
+            MessageType::HandshakeAck,
+            request->requestId,
+            offlinepdf::protocol::encodeJsonObject(QJsonObject{
+                {QStringLiteral("protocolVersion"),
+                 static_cast<int>(offlinepdf::protocol::kVersion)},
+                {QStringLiteral("workerVersion"), QStringLiteral("fixture")},
+            }),
+        });
+
+        FrameReader reader;
+        for (;;) {
+            const std::optional<Frame> incoming = readFrame(reader);
+            if (!incoming.has_value()) {
+                return 1;
+            }
+
+            if (incoming->type == MessageType::OpenDocument) {
+                offlinepdf::protocol::DocumentMetadata metadata;
+                metadata.pageCount = 1;
+                metadata.pages = {offlinepdf::protocol::PageSize{100.0, 100.0}};
+                writeFrame(Frame{
+                    offlinepdf::protocol::kVersion,
+                    MessageType::DocumentMetadata,
+                    incoming->requestId,
+                    offlinepdf::protocol::documentMetadataPayload(metadata),
+                });
+            } else if (incoming->type == MessageType::RenderPage) {
+                writeFrame(Frame{
+                    offlinepdf::protocol::kVersion,
+                    MessageType::Error,
+                    incoming->requestId,
+                    offlinepdf::protocol::errorPayload(QStringLiteral("render_failed"),
+                                                       QStringLiteral("Fixture render failure")),
+                });
+            } else if (incoming->type == MessageType::CloseDocument) {
+                writeFrame(Frame{
+                    offlinepdf::protocol::kVersion,
+                    MessageType::DocumentClosed,
+                    incoming->requestId,
+                    {},
+                });
+            } else if (incoming->type == MessageType::Shutdown) {
+                writeFrame(Frame{
+                    offlinepdf::protocol::kVersion,
+                    MessageType::ShutdownAck,
+                    incoming->requestId,
+                    {},
+                });
+                return 0;
+            } else {
+                return 1;
+            }
+        }
     }
 
     return 1;

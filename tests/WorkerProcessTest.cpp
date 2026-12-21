@@ -1,3 +1,4 @@
+#include "PdfFixtures.h"
 #include "pdf/Protocol.h"
 
 #include <QCoreApplication>
@@ -5,6 +6,8 @@
 #include <QDir>
 #include <QJsonObject>
 #include <QProcess>
+#include <QSizeF>
+#include <QTemporaryDir>
 #include <QtEndian>
 #include <QtTest>
 
@@ -16,7 +19,7 @@ namespace {
 
 QString workerPath()
 {
-    return QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("offline-pdf-worker"));
+    return QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("pdforge-worker"));
 }
 
 bool startWorker(QProcess &process)
@@ -88,6 +91,59 @@ Frame handshakeRequest(quint64 requestId)
     return Frame{offlinepdf::protocol::kVersion, MessageType::Handshake, requestId, payload};
 }
 
+bool performHandshake(QProcess &process, FrameReader &reader)
+{
+    Frame response;
+    return sendFrame(process, handshakeRequest(1))
+        && readFrame(process, reader, response)
+        && response.type == MessageType::HandshakeAck
+        && response.requestId == quint64(1);
+}
+
+bool expectError(QProcess &process, FrameReader &reader, quint64 requestId,
+                 const Frame &request, const QString &expectedCode)
+{
+    Frame response;
+    if (!sendFrame(process, request) || !readFrame(process, reader, response)) {
+        return false;
+    }
+    if (response.type != MessageType::Error || response.requestId != requestId) {
+        return false;
+    }
+
+    QString code;
+    QString message;
+    return offlinepdf::protocol::parseErrorPayload(response.payload, code, message)
+        && code == expectedCode && !message.isEmpty();
+}
+
+Frame openDocumentRequest(quint64 requestId, const QString &path)
+{
+    return Frame{offlinepdf::protocol::kVersion, MessageType::OpenDocument, requestId,
+                 offlinepdf::protocol::openDocumentPayload(path)};
+}
+
+Frame renderPageRequest(quint64 requestId, int pageIndex, int maxWidth, int maxHeight)
+{
+    return Frame{
+        offlinepdf::protocol::kVersion,
+        MessageType::RenderPage,
+        requestId,
+        offlinepdf::protocol::renderPagePayload(
+            offlinepdf::protocol::RenderPageRequest{pageIndex, maxWidth, maxHeight}),
+    };
+}
+
+void verifyPixel(const offlinepdf::protocol::RenderedImage &image, int x, int y,
+                 int red, int green, int blue)
+{
+    const qsizetype offset = static_cast<qsizetype>(y) * image.stride + x * 4;
+    QCOMPARE(static_cast<quint8>(image.pixels.at(offset)), static_cast<quint8>(blue));
+    QCOMPARE(static_cast<quint8>(image.pixels.at(offset + 1)), static_cast<quint8>(green));
+    QCOMPARE(static_cast<quint8>(image.pixels.at(offset + 2)), static_cast<quint8>(red));
+    QCOMPARE(static_cast<quint8>(image.pixels.at(offset + 3)), static_cast<quint8>(0xFF));
+}
+
 QByteArray rawFrameHeader(quint16 version, MessageType type, quint64 requestId, quint32 payloadLength)
 {
     QByteArray header(offlinepdf::protocol::kHeaderSize, '\0');
@@ -112,6 +168,13 @@ private slots:
     void rejectsMalformedFrame();
     void rejectsOversizedFrame();
     void exitsWhenInputCloses();
+    void opensReportsMetadataClosesAndReopensDocument();
+    void rejectsSecondOpenUntilCurrentDocumentCloses();
+    void reportsDistinctDocumentOpenErrors();
+    void rejectsInvalidOpenDocumentPayload();
+    void rendersPagesAndValidatesPixelData();
+    void rejectsInvalidRenderRequestsAndResourceLimits();
+    void closesWhileRenderingPending();
 };
 
 void WorkerProcessTest::handshakePingAndShutdown()
@@ -230,6 +293,393 @@ void WorkerProcessTest::exitsWhenInputCloses()
     QVERIFY(startWorker(process));
 
     process.closeWriteChannel();
+    QVERIFY(process.waitForFinished(3000));
+    QCOMPARE(process.exitStatus(), QProcess::NormalExit);
+    QCOMPARE(process.exitCode(), 0);
+}
+
+void WorkerProcessTest::opensReportsMetadataClosesAndReopensDocument()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+
+    const QString firstPath = directory.filePath(QStringLiteral("two page document.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(
+        firstPath,
+        offlinepdf::test::makePdfWithPages(
+            QList<QSizeF>{QSizeF(200.0, 100.0), QSizeF(300.0, 150.0)})));
+
+    const QString secondPath = directory.filePath(QStringLiteral("second.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(
+        secondPath,
+        offlinepdf::test::makePdfWithPages(QList<QSizeF>{QSizeF(612.0, 792.0)})));
+
+    QProcess process;
+    QVERIFY(startWorker(process));
+    FrameReader reader;
+    QVERIFY(performHandshake(process, reader));
+
+    Frame response;
+    QVERIFY(sendFrame(process, openDocumentRequest(10, firstPath)));
+    QVERIFY(readFrame(process, reader, response));
+    QCOMPARE(response.type, MessageType::DocumentMetadata);
+    QCOMPARE(response.requestId, quint64(10));
+
+    offlinepdf::protocol::DocumentMetadata metadata;
+    QString error;
+    QVERIFY(offlinepdf::protocol::parseDocumentMetadataPayload(
+        response.payload, metadata, &error));
+    QCOMPARE(metadata.pageCount, 2);
+    QCOMPARE(metadata.pages.size(), 2);
+    QVERIFY(qAbs(metadata.pages.at(0).width - 200.0) < 0.01);
+    QVERIFY(qAbs(metadata.pages.at(0).height - 100.0) < 0.01);
+    QVERIFY(qAbs(metadata.pages.at(1).width - 300.0) < 0.01);
+    QVERIFY(qAbs(metadata.pages.at(1).height - 150.0) < 0.01);
+
+    QVERIFY(sendFrame(process, Frame{
+        offlinepdf::protocol::kVersion, MessageType::CloseDocument, 11, {}}));
+    QVERIFY(readFrame(process, reader, response));
+    QCOMPARE(response.type, MessageType::DocumentClosed);
+    QCOMPARE(response.requestId, quint64(11));
+    QCOMPARE(process.state(), QProcess::Running);
+
+    QVERIFY(sendFrame(process, openDocumentRequest(12, secondPath)));
+    QVERIFY(readFrame(process, reader, response));
+    QCOMPARE(response.type, MessageType::DocumentMetadata);
+    QCOMPARE(response.requestId, quint64(12));
+
+    offlinepdf::protocol::DocumentMetadata reopenedMetadata;
+    QVERIFY(offlinepdf::protocol::parseDocumentMetadataPayload(
+        response.payload, reopenedMetadata, &error));
+    QCOMPARE(reopenedMetadata.pageCount, 1);
+    QCOMPARE(reopenedMetadata.pages.size(), 1);
+    QVERIFY(qAbs(reopenedMetadata.pages.at(0).width - 612.0) < 0.01);
+    QVERIFY(qAbs(reopenedMetadata.pages.at(0).height - 792.0) < 0.01);
+
+    QVERIFY(sendFrame(process, Frame{
+        offlinepdf::protocol::kVersion, MessageType::Shutdown, 13, {}}));
+    QVERIFY(readFrame(process, reader, response));
+    QCOMPARE(response.type, MessageType::ShutdownAck);
+    QCOMPARE(response.requestId, quint64(13));
+    QVERIFY(process.waitForFinished(3000));
+    QCOMPARE(process.exitStatus(), QProcess::NormalExit);
+    QCOMPARE(process.exitCode(), 0);
+}
+
+void WorkerProcessTest::rejectsSecondOpenUntilCurrentDocumentCloses()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = directory.filePath(QStringLiteral("document.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(
+        path, offlinepdf::test::makePdfWithPages(QList<QSizeF>{QSizeF(100.0, 100.0)})));
+
+    QProcess process;
+    QVERIFY(startWorker(process));
+    FrameReader reader;
+    QVERIFY(performHandshake(process, reader));
+
+    Frame response;
+    QVERIFY(sendFrame(process, openDocumentRequest(20, path)));
+    QVERIFY(readFrame(process, reader, response));
+    QCOMPARE(response.type, MessageType::DocumentMetadata);
+
+    QVERIFY(expectError(
+        process, reader, 21, openDocumentRequest(21, path),
+        QStringLiteral("document_already_open")));
+    QCOMPARE(process.state(), QProcess::Running);
+
+    QVERIFY(sendFrame(process, Frame{
+        offlinepdf::protocol::kVersion, MessageType::CloseDocument, 22, {}}));
+    QVERIFY(readFrame(process, reader, response));
+    QCOMPARE(response.type, MessageType::DocumentClosed);
+    QCOMPARE(response.requestId, quint64(22));
+
+    QVERIFY(expectError(
+        process, reader, 23,
+        Frame{offlinepdf::protocol::kVersion, MessageType::CloseDocument, 23, {}},
+        QStringLiteral("no_document_open")));
+    QCOMPARE(process.state(), QProcess::Running);
+
+    process.kill();
+    QVERIFY(process.waitForFinished(3000));
+}
+
+void WorkerProcessTest::reportsDistinctDocumentOpenErrors()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+
+    const QString missingPath = directory.filePath(QStringLiteral("missing.pdf"));
+    const QString malformedPath = directory.filePath(QStringLiteral("malformed.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(malformedPath,
+                                              offlinepdf::test::makeMalformedPdf()));
+
+    const QString passwordPath = directory.filePath(QStringLiteral("password.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(
+        passwordPath, offlinepdf::test::makePasswordProtectedPdf()));
+
+    const QString securityPath = directory.filePath(QStringLiteral("security.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(
+        securityPath, offlinepdf::test::makeUnsupportedSecurityPdf()));
+
+    const QString validPath = directory.filePath(QStringLiteral("valid.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(
+        validPath,
+        offlinepdf::test::makePdfWithPages(QList<QSizeF>{QSizeF(120.0, 80.0)})));
+
+    QProcess process;
+    QVERIFY(startWorker(process));
+    FrameReader reader;
+    QVERIFY(performHandshake(process, reader));
+
+    struct ErrorCase {
+        QString path;
+        QString code;
+    };
+    const QList<ErrorCase> cases = {
+        {missingPath, QStringLiteral("file_not_found")},
+        {directory.path(), QStringLiteral("file_unreadable")},
+        {malformedPath, QStringLiteral("invalid_file")},
+        {passwordPath, QStringLiteral("password_required")},
+        {securityPath, QStringLiteral("unsupported_security")},
+    };
+
+    quint64 requestId = 30;
+    for (const ErrorCase &errorCase : cases) {
+        QVERIFY2(expectError(process, reader, requestId,
+                             openDocumentRequest(requestId, errorCase.path), errorCase.code),
+                 qPrintable(errorCase.code));
+        QCOMPARE(process.state(), QProcess::Running);
+        ++requestId;
+    }
+
+    Frame response;
+    QVERIFY(sendFrame(process, openDocumentRequest(requestId, validPath)));
+    QVERIFY(readFrame(process, reader, response));
+    QCOMPARE(response.type, MessageType::DocumentMetadata);
+    QCOMPARE(response.requestId, requestId);
+
+    offlinepdf::protocol::DocumentMetadata metadata;
+    QString error;
+    QVERIFY(offlinepdf::protocol::parseDocumentMetadataPayload(
+        response.payload, metadata, &error));
+    QCOMPARE(metadata.pageCount, 1);
+
+    process.kill();
+    QVERIFY(process.waitForFinished(3000));
+}
+
+void WorkerProcessTest::rejectsInvalidOpenDocumentPayload()
+{
+    QProcess process;
+    QVERIFY(startWorker(process));
+    FrameReader reader;
+    QVERIFY(performHandshake(process, reader));
+
+    QVERIFY(expectError(
+        process, reader, 40,
+        Frame{offlinepdf::protocol::kVersion, MessageType::OpenDocument, 40, "{}"},
+        QStringLiteral("invalid_payload")));
+    QVERIFY(expectError(
+        process, reader, 41,
+        Frame{offlinepdf::protocol::kVersion, MessageType::OpenDocument, 41,
+              offlinepdf::protocol::openDocumentPayload(QString())},
+        QStringLiteral("invalid_payload")));
+    QCOMPARE(process.state(), QProcess::Running);
+
+    process.kill();
+    QVERIFY(process.waitForFinished(3000));
+}
+
+void WorkerProcessTest::rendersPagesAndValidatesPixelData()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+
+    const QSizeF firstSize(200.0, 100.0);
+    const QSizeF secondSize(100.0, 300.0);
+    const QString path = directory.filePath(QStringLiteral("colored pages.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(
+        path,
+        offlinepdf::test::makePdfWithPageContents(
+            QList<QSizeF>{firstSize, secondSize},
+            QList<QByteArray>{offlinepdf::test::solidPageContent(firstSize, 255, 0, 0),
+                              offlinepdf::test::solidPageContent(secondSize, 0, 0, 255)})));
+
+    QProcess process;
+    QVERIFY(startWorker(process));
+    FrameReader reader;
+    QVERIFY(performHandshake(process, reader));
+
+    Frame response;
+    QVERIFY(sendFrame(process, openDocumentRequest(50, path)));
+    QVERIFY(readFrame(process, reader, response));
+    QCOMPARE(response.type, MessageType::DocumentMetadata);
+
+    QVERIFY(sendFrame(process, renderPageRequest(51, 0, 200, 100)));
+    QVERIFY(readFrame(process, reader, response, 5000));
+    QCOMPARE(response.type, MessageType::RenderedPage);
+    QCOMPARE(response.requestId, quint64(51));
+
+    offlinepdf::protocol::RenderedImage firstImage;
+    QString error;
+    QVERIFY(offlinepdf::protocol::parseRenderedPagePayload(
+        response.payload, firstImage, &error));
+    QCOMPARE(firstImage.pageIndex, 0);
+    QCOMPARE(firstImage.width, 200);
+    QCOMPARE(firstImage.height, 100);
+    QCOMPARE(firstImage.stride, 200 * 4);
+    QCOMPARE(firstImage.format, offlinepdf::protocol::PixelFormat::Bgra8888);
+    QCOMPARE(firstImage.pixels.size(), 200 * 100 * 4);
+    verifyPixel(firstImage, 100, 50, 255, 0, 0);
+
+    QVERIFY(sendFrame(process, renderPageRequest(52, 0, 100, 100)));
+    QVERIFY(readFrame(process, reader, response, 5000));
+    QCOMPARE(response.type, MessageType::RenderedPage);
+
+    offlinepdf::protocol::RenderedImage scaledFirstImage;
+    QVERIFY(offlinepdf::protocol::parseRenderedPagePayload(
+        response.payload, scaledFirstImage, &error));
+    QCOMPARE(scaledFirstImage.width, 100);
+    QCOMPARE(scaledFirstImage.height, 50);
+    verifyPixel(scaledFirstImage, 50, 25, 255, 0, 0);
+
+    QVERIFY(sendFrame(process, renderPageRequest(53, 1, 100, 300)));
+    QVERIFY(readFrame(process, reader, response, 5000));
+    QCOMPARE(response.type, MessageType::RenderedPage);
+
+    offlinepdf::protocol::RenderedImage secondImage;
+    QVERIFY(offlinepdf::protocol::parseRenderedPagePayload(
+        response.payload, secondImage, &error));
+    QCOMPARE(secondImage.pageIndex, 1);
+    QCOMPARE(secondImage.width, 100);
+    QCOMPARE(secondImage.height, 300);
+    verifyPixel(secondImage, 50, 150, 0, 0, 255);
+
+    QVERIFY(sendFrame(process, Frame{
+        offlinepdf::protocol::kVersion, MessageType::Shutdown, 54, {}}));
+    QVERIFY(readFrame(process, reader, response));
+    QCOMPARE(response.type, MessageType::ShutdownAck);
+    QVERIFY(process.waitForFinished(3000));
+    QCOMPARE(process.exitStatus(), QProcess::NormalExit);
+    QCOMPARE(process.exitCode(), 0);
+}
+
+void WorkerProcessTest::rejectsInvalidRenderRequestsAndResourceLimits()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+
+    const QString path = directory.filePath(QStringLiteral("square.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(
+        path, offlinepdf::test::makePdf(QSizeF(100.0, 100.0))));
+
+    QProcess process;
+    QVERIFY(startWorker(process));
+    FrameReader reader;
+    QVERIFY(performHandshake(process, reader));
+
+    QVERIFY(expectError(process, reader, 60, renderPageRequest(60, 0, 100, 100),
+                        QStringLiteral("no_document_open")));
+
+    Frame response;
+    QVERIFY(sendFrame(process, openDocumentRequest(61, path)));
+    QVERIFY(readFrame(process, reader, response));
+    QCOMPARE(response.type, MessageType::DocumentMetadata);
+
+    QVERIFY(expectError(process, reader, 62, renderPageRequest(62, -1, 100, 100),
+                        QStringLiteral("invalid_page")));
+    QVERIFY(expectError(process, reader, 63, renderPageRequest(63, 1, 100, 100),
+                        QStringLiteral("invalid_page")));
+    QVERIFY(expectError(
+        process, reader, 64,
+        Frame{offlinepdf::protocol::kVersion, MessageType::RenderPage, 64, "{}"},
+        QStringLiteral("invalid_payload")));
+    QVERIFY(expectError(process, reader, 65, renderPageRequest(65, 0, 0, 100),
+                        QStringLiteral("invalid_payload")));
+    QVERIFY(expectError(process, reader, 66, renderPageRequest(66, 0, 100, -1),
+                        QStringLiteral("invalid_payload")));
+    QVERIFY(expectError(
+        process, reader, 67,
+        renderPageRequest(67, 0, offlinepdf::protocol::kMaxRenderDimension + 1, 100),
+        QStringLiteral("resource_limit")));
+    QVERIFY(expectError(
+        process, reader, 68,
+        renderPageRequest(68, 0, 100, offlinepdf::protocol::kMaxRenderDimension + 1),
+        QStringLiteral("resource_limit")));
+    QVERIFY(expectError(
+        process, reader, 69,
+        renderPageRequest(69, 0, offlinepdf::protocol::kMaxRenderDimension,
+                          offlinepdf::protocol::kMaxRenderDimension),
+        QStringLiteral("resource_limit")));
+    QCOMPARE(process.state(), QProcess::Running);
+
+    QVERIFY(sendFrame(process, renderPageRequest(70, 0, 100, 100)));
+    QVERIFY(readFrame(process, reader, response));
+    QCOMPARE(response.type, MessageType::RenderedPage);
+    QCOMPARE(response.requestId, quint64(70));
+
+    offlinepdf::protocol::RenderedImage image;
+    QString error;
+    QVERIFY(offlinepdf::protocol::parseRenderedPagePayload(response.payload, image, &error));
+    QCOMPARE(image.width, 100);
+    QCOMPARE(image.height, 100);
+
+    process.kill();
+    QVERIFY(process.waitForFinished(3000));
+}
+
+void WorkerProcessTest::closesWhileRenderingPending()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+
+    const QString path = directory.filePath(QStringLiteral("render then close.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(
+        path, offlinepdf::test::makePdf(QSizeF(300.0, 300.0))));
+
+    QProcess process;
+    QVERIFY(startWorker(process));
+    FrameReader reader;
+    QVERIFY(performHandshake(process, reader));
+
+    Frame response;
+    QVERIFY(sendFrame(process, openDocumentRequest(80, path)));
+    QVERIFY(readFrame(process, reader, response));
+    QCOMPARE(response.type, MessageType::DocumentMetadata);
+
+    const std::optional<QByteArray> renderFrame =
+        offlinepdf::protocol::encodeFrame(renderPageRequest(81, 0, 256, 256));
+    const std::optional<QByteArray> closeFrame = offlinepdf::protocol::encodeFrame(
+        Frame{offlinepdf::protocol::kVersion, MessageType::CloseDocument, 82, {}});
+    QVERIFY(renderFrame.has_value());
+    QVERIFY(closeFrame.has_value());
+    const QByteArray combined = *renderFrame + *closeFrame;
+    QCOMPARE(process.write(combined), combined.size());
+    QVERIFY(process.waitForBytesWritten(3000));
+
+    QVERIFY(readFrame(process, reader, response, 5000));
+    QCOMPARE(response.type, MessageType::RenderedPage);
+    QCOMPARE(response.requestId, quint64(81));
+    offlinepdf::protocol::RenderedImage image;
+    QString error;
+    QVERIFY(offlinepdf::protocol::parseRenderedPagePayload(response.payload, image, &error));
+    QCOMPARE(image.width, 256);
+    QCOMPARE(image.height, 256);
+
+    QVERIFY(readFrame(process, reader, response));
+    QCOMPARE(response.type, MessageType::DocumentClosed);
+    QCOMPARE(response.requestId, quint64(82));
+    QCOMPARE(process.state(), QProcess::Running);
+
+    QVERIFY(expectError(process, reader, 83, renderPageRequest(83, 0, 100, 100),
+                        QStringLiteral("no_document_open")));
+
+    QVERIFY(sendFrame(process, Frame{
+        offlinepdf::protocol::kVersion, MessageType::Shutdown, 84, {}}));
+    QVERIFY(readFrame(process, reader, response));
+    QCOMPARE(response.type, MessageType::ShutdownAck);
     QVERIFY(process.waitForFinished(3000));
     QCOMPARE(process.exitStatus(), QProcess::NormalExit);
     QCOMPARE(process.exitCode(), 0);
