@@ -23,9 +23,12 @@ Use the real worker executable and generated fixtures:
 - handshake, version mismatch, orderly shutdown, crashes, and timeouts;
 - PDFium library initialization, loading a generated in-memory PDF, page count, page dimensions, and a rendered bitmap pixel check through `pdforge-worker --self-test` (CTest target `pdfium-smoke`);
 - opening documents, page counts, page sizes, close/reopen lifecycle, duplicate-open rejection, and distinct typed errors for missing/unreadable files, malformed PDFs, password-protected documents, and unsupported security;
-- rendering the first page, pixel dimensions and BGRA pixel values, pages with different dimensions, aspect-ratio scaling, invalid page indices, rendering without an open document, invalid render payloads, dimension/pixel resource limits, and closing while a render is pending;
+- rendering pages, pixel dimensions and BGRA pixel values, pages with different dimensions, aspect-ratio scaling, invalid page indices, rendering without an open document, invalid render payloads, dimension/pixel resource limits, and closing while a render is pending;
+- rendering tiles with quadrant fixtures, tile pixel cropping, partial edge tiles, invalid tile geometry, missing documents, tile/canvas resource limits, and closing while a tile request is pending;
+- worker request timeout termination, error reporting, `stopped` delivery, and worker restartability using a deliberately hung fake worker;
+- tile cache byte accounting, LRU eviction, replacement, removal, and byte-limit changes;
+- tile scheduling with a controllable fake worker: visible-before-prefetch priority, in-flight request coalescing, and stale page/zoom response discard;
 - stale render results after close or replacement in the client and UI;
-- future tile rendering, caching, cancellation, and repeated-request coalescing;
 - oversized messages and malformed worker output;
 - save and reopen behavior for every supported edit.
 
@@ -35,9 +38,15 @@ PDFium runs only in the worker. Tests inspect its results through the protocol a
 
 Before release, run `./scripts/generate-third-party-notices.py --check` after building PDFium to verify `THIRD_PARTY_NOTICES.md` matches the pinned checkout, GN arguments, and compiled archive object inventory.
 
+### Offline and isolation checks
+
+Run both builds' test suites inside a network-isolated namespace, for example `unshare -Urn -- ctest --preset release --output-on-failure`, and verify application startup in the same environment. The UI and worker tests exercise opening, rendering, navigation, and zoom through the real worker without network access.
+
+Confirm worker isolation statically and from the build products: PDFium references must occur only under `src/worker`, the UI library must have no undefined PDFium symbols, and `pdforge` must not link a PDFium library or `Qt6Network`. Record the results with the final test run.
+
 ### UI tests
 
-Run widget tests offscreen through Qt Test. Cover the empty state, document action states, opening through the file-open dialog path where practical, metadata display, automatic first-page display with preserved aspect ratio, pixel content after replacement without stale output, close/reopen behavior, loading state, and distinct open and render error presentation. The render-error test uses the fixture worker with a controlled failure mode.
+Run widget tests offscreen through Qt Test. Cover the empty state, document action states, opening through the file-open dialog path where practical, metadata display, automatic tiled page display with preserved aspect ratio and pixel content after replacement without stale output, close/reopen behavior, loading state, distinct open and render error presentation, previous/next page controls, page number input and keyboard shortcuts, page/zoom status updates, zoom in/out/reset, fit-width/fit-page modes, and action enablement at zoom and page limits. Render-error and scheduler tests use the fixture worker with controlled failure, delayed-response, and request-logging modes.
 
 ### Manual checks
 

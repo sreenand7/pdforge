@@ -15,6 +15,7 @@ class WorkerClient final : public QObject
 public:
     explicit WorkerClient(QObject *parent = nullptr);
     explicit WorkerClient(const QString &workerProgram, QObject *parent = nullptr);
+    WorkerClient(const QString &workerProgram, int requestTimeoutMs, QObject *parent = nullptr);
     ~WorkerClient() override;
 
     bool start();
@@ -22,6 +23,7 @@ public:
     quint64 openDocument(const QString &path);
     quint64 closeDocument();
     quint64 renderPage(int pageIndex, int maxWidth, int maxHeight);
+    quint64 renderTile(const offlinepdf::protocol::RenderTileRequest &request);
     bool shutdown();
 
     bool isReady() const;
@@ -36,7 +38,9 @@ signals:
     void documentClosed(quint64 requestId);
     void documentError(quint64 requestId, const QString &code, const QString &message);
     void pageRendered(quint64 requestId, offlinepdf::protocol::RenderedImage image);
+    void tileRendered(quint64 requestId, offlinepdf::protocol::RenderedTile tile);
     void renderError(quint64 requestId, const QString &code, const QString &message);
+    void tileError(quint64 requestId, const QString &code, const QString &message);
     void errorOccurred(const QString &message);
     void stopped();
 
@@ -56,6 +60,9 @@ private:
     void handleFailedToStart();
     void fail(const QString &message);
     bool writeFrame(const offlinepdf::protocol::Frame &frame);
+    void armRequestTimer();
+    void requestCompleted();
+    bool hasPendingRequests() const;
     void cleanupProcess();
 
     QString workerProgram_;
@@ -71,6 +78,9 @@ private:
     QSet<quint64> pendingOpenRequests_;
     QSet<quint64> pendingCloseRequests_;
     QSet<quint64> pendingRenderRequests_;
+    QSet<quint64> pendingTileRequests_;
+    int requestTimeoutMs_ = 0;
+    QTimer requestTimer_;
     QTimer handshakeTimer_;
     QTimer shutdownTimer_;
 };

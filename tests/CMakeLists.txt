@@ -11,6 +11,28 @@ set_tests_properties(main-window PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )
 
+add_executable(pdforge-tile-cache-tests
+    TileCacheTest.cpp
+)
+
+target_link_libraries(pdforge-tile-cache-tests PRIVATE pdforge-ui Qt6::Test)
+offlinepdf_enable_warnings(pdforge-tile-cache-tests)
+
+add_test(NAME tile-cache COMMAND pdforge-tile-cache-tests)
+
+add_executable(pdforge-page-view-tests
+    PageViewTest.cpp
+)
+
+target_link_libraries(pdforge-page-view-tests PRIVATE pdforge-ui Qt6::Test)
+offlinepdf_enable_warnings(pdforge-page-view-tests)
+add_dependencies(pdforge-page-view-tests pdforge-worker worker-test-fixture)
+
+add_test(NAME page-view COMMAND pdforge-page-view-tests)
+set_tests_properties(page-view PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+)
+
 add_executable(pdforge-protocol-tests
     ProtocolTest.cpp
 )

@@ -19,6 +19,10 @@ offlinepdf_enable_warnings(pdforge-worker-client)
 add_library(pdforge-ui STATIC
     ui/MainWindow.cpp
     ui/MainWindow.h
+    ui/PageView.cpp
+    ui/PageView.h
+    ui/TileCache.cpp
+    ui/TileCache.h
 )
 
 target_include_directories(pdforge-ui PUBLIC "${PROJECT_SOURCE_DIR}/src")

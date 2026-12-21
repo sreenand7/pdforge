@@ -34,7 +34,10 @@ private slots:
     void opensClosesAndReopensDocuments();
     void reportsDocumentOpenErrorsAndStaysReady();
     void rendersPagesAndReportsRenderErrors();
+    void rendersTilesAndReportsTileErrors();
+    void timesOutUnresponsiveRenderAndStopsWorker();
     void closesWhileRenderIsPending();
+    void closesWhileTileIsPending();
 };
 
 void WorkerClientTest::cleanup()
@@ -503,6 +506,160 @@ void WorkerClientTest::closesWhileRenderIsPending()
     QTRY_COMPARE_WITH_TIMEOUT(renderErrorSpy.count(), 1, 2000);
     QCOMPARE(renderErrorSpy.takeFirst().at(1).toString(),
              QStringLiteral("no_document_open"));
+
+    QVERIFY(client.shutdown());
+    QTRY_VERIFY_WITH_TIMEOUT(stoppedSpy.count() >= 1, 3000);
+    QCOMPARE(errorSpy.count(), 0);
+}
+
+void WorkerClientTest::rendersTilesAndReportsTileErrors()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+
+    const QSizeF pageSize(200.0, 100.0);
+    const QByteArray content = QByteArrayLiteral(
+        "1 0 0 rg 0 50 100 50 re f\n"
+        "0 1 0 rg 100 50 100 50 re f\n"
+        "0 0 1 rg 0 0 100 50 re f\n"
+        "1 1 0 rg 100 0 100 50 re f\n");
+    const QString path = directory.filePath(QStringLiteral("quadrants.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(
+        path, offlinepdf::test::makePdfWithPageContents(QList<QSizeF>{pageSize},
+                                                        QList<QByteArray>{content})));
+
+    WorkerClient client;
+    QSignalSpy readySpy(&client, &WorkerClient::ready);
+    QSignalSpy openedSpy(&client, &WorkerClient::documentOpened);
+    QSignalSpy closedSpy(&client, &WorkerClient::documentClosed);
+    QSignalSpy tileSpy(&client, &WorkerClient::tileRendered);
+    QSignalSpy tileErrorSpy(&client, &WorkerClient::tileError);
+    QSignalSpy errorSpy(&client, &WorkerClient::errorOccurred);
+    QSignalSpy stoppedSpy(&client, &WorkerClient::stopped);
+
+    QVERIFY(client.start());
+    QTRY_VERIFY_WITH_TIMEOUT(readySpy.count() >= 1, 3000);
+    QVERIFY(client.openDocument(path) != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(openedSpy.count(), 1, 3000);
+    openedSpy.takeFirst();
+
+    const offlinepdf::protocol::RenderTileRequest request{0, 200, 100, 100, 0, 100, 50};
+    const quint64 tileId = client.renderTile(request);
+    QVERIFY(tileId != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(tileSpy.count(), 1, 5000);
+    {
+        const QList<QVariant> args = tileSpy.takeFirst();
+        QCOMPARE(args.at(0).toULongLong(), tileId);
+        const auto tile = qvariant_cast<offlinepdf::protocol::RenderedTile>(args.at(1));
+        QCOMPARE(tile.pageIndex, 0);
+        QCOMPARE(tile.pageWidth, 200);
+        QCOMPARE(tile.pageHeight, 100);
+        QCOMPARE(tile.x, 100);
+        QCOMPARE(tile.y, 0);
+        QCOMPARE(tile.width, 100);
+        QCOMPARE(tile.height, 50);
+        const qsizetype offset = 25 * tile.stride + 50 * 4;
+        QCOMPARE(static_cast<quint8>(tile.pixels.at(offset)), quint8(0));
+        QCOMPARE(static_cast<quint8>(tile.pixels.at(offset + 1)), quint8(255));
+        QCOMPARE(static_cast<quint8>(tile.pixels.at(offset + 2)), quint8(0));
+    }
+
+    const quint64 invalidId = client.renderTile(
+        offlinepdf::protocol::RenderTileRequest{5, 200, 100, 0, 0, 100, 100});
+    QVERIFY(invalidId != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(tileErrorSpy.count(), 1, 2000);
+    {
+        const QList<QVariant> args = tileErrorSpy.takeFirst();
+        QCOMPARE(args.at(0).toULongLong(), invalidId);
+        QCOMPARE(args.at(1).toString(), QStringLiteral("invalid_page"));
+    }
+
+    const quint64 resourceId = client.renderTile(
+        offlinepdf::protocol::RenderTileRequest{0, 5000, 100, 0, 0,
+                                                offlinepdf::protocol::kMaxRenderDimension + 1,
+                                                100});
+    QVERIFY(resourceId != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(tileErrorSpy.count(), 1, 2000);
+    QCOMPARE(tileErrorSpy.takeFirst().at(1).toString(), QStringLiteral("resource_limit"));
+    QVERIFY(client.isReady());
+
+    QVERIFY(client.closeDocument() != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(closedSpy.count(), 1, 2000);
+    closedSpy.takeFirst();
+
+    QVERIFY(client.shutdown());
+    QTRY_VERIFY_WITH_TIMEOUT(stoppedSpy.count() >= 1, 3000);
+    QCOMPARE(errorSpy.count(), 0);
+}
+
+void WorkerClientTest::timesOutUnresponsiveRenderAndStopsWorker()
+{
+    qputenv("OFFLINE_PDF_TEST_WORKER_MODE", "render_hang");
+    WorkerClient client(fixturePath(), 300);
+
+    QSignalSpy readySpy(&client, &WorkerClient::ready);
+    QSignalSpy openedSpy(&client, &WorkerClient::documentOpened);
+    QSignalSpy tileSpy(&client, &WorkerClient::tileRendered);
+    QSignalSpy errorSpy(&client, &WorkerClient::errorOccurred);
+    QSignalSpy stoppedSpy(&client, &WorkerClient::stopped);
+
+    QVERIFY(client.start());
+    QTRY_VERIFY_WITH_TIMEOUT(readySpy.count() >= 1, 3000);
+    QVERIFY(client.openDocument(QStringLiteral("/tmp/unused.pdf")) != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(openedSpy.count(), 1, 2000);
+    openedSpy.takeFirst();
+
+    const quint64 tileId = client.renderTile(
+        offlinepdf::protocol::RenderTileRequest{0, 100, 100, 0, 0, 100, 100});
+    QVERIFY(tileId != 0);
+    QTRY_VERIFY_WITH_TIMEOUT(errorSpy.count() >= 1, 2000);
+    QVERIFY(errorSpy.first().at(0).toString().contains(QStringLiteral("in time")));
+    QTRY_VERIFY_WITH_TIMEOUT(stoppedSpy.count() >= 1, 2000);
+    QCOMPARE(tileSpy.count(), 0);
+    QVERIFY(!client.isRunning());
+    QVERIFY(!client.isReady());
+
+    QVERIFY(client.start());
+    QTRY_COMPARE_WITH_TIMEOUT(readySpy.count(), 2, 3000);
+    QVERIFY(client.isReady());
+    QVERIFY(client.shutdown());
+    QTRY_VERIFY_WITH_TIMEOUT(stoppedSpy.count() >= 2, 3000);
+}
+
+void WorkerClientTest::closesWhileTileIsPending()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = directory.filePath(QStringLiteral("pending tile.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(
+        path, offlinepdf::test::makePdf(QSizeF(300.0, 300.0))));
+
+    WorkerClient client;
+    QSignalSpy readySpy(&client, &WorkerClient::ready);
+    QSignalSpy openedSpy(&client, &WorkerClient::documentOpened);
+    QSignalSpy closedSpy(&client, &WorkerClient::documentClosed);
+    QSignalSpy tileSpy(&client, &WorkerClient::tileRendered);
+    QSignalSpy errorSpy(&client, &WorkerClient::errorOccurred);
+    QSignalSpy stoppedSpy(&client, &WorkerClient::stopped);
+
+    QVERIFY(client.start());
+    QTRY_VERIFY_WITH_TIMEOUT(readySpy.count() >= 1, 3000);
+    QVERIFY(client.openDocument(path) != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(openedSpy.count(), 1, 3000);
+    openedSpy.takeFirst();
+
+    const quint64 tileId = client.renderTile(
+        offlinepdf::protocol::RenderTileRequest{0, 300, 300, 0, 0, 256, 256});
+    const quint64 closeId = client.closeDocument();
+    QVERIFY(tileId != 0);
+    QVERIFY(closeId != 0);
+
+    QTRY_COMPARE_WITH_TIMEOUT(tileSpy.count(), 1, 5000);
+    QCOMPARE(tileSpy.takeFirst().at(0).toULongLong(), tileId);
+    QTRY_COMPARE_WITH_TIMEOUT(closedSpy.count(), 1, 2000);
+    QCOMPARE(closedSpy.takeFirst().at(0).toULongLong(), closeId);
+    QCOMPARE(errorSpy.count(), 0);
+    QVERIFY(client.isReady());
 
     QVERIFY(client.shutdown());
     QTRY_VERIFY_WITH_TIMEOUT(stoppedSpy.count() >= 1, 3000);

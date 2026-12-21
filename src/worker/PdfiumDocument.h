@@ -23,6 +23,9 @@ public:
               QString *errorCode, QString *errorMessage);
     bool renderPage(int pageIndex, int maxWidth, int maxHeight, QByteArray *payload,
                     QString *errorCode, QString *errorMessage);
+    bool renderTile(int pageIndex, int pageWidth, int pageHeight, int x, int y, int width,
+                    int height, QByteArray *payload, QString *errorCode,
+                    QString *errorMessage);
     void close();
     bool isOpen() const;
 

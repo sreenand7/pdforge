@@ -1,6 +1,7 @@
 #include "ui/MainWindow.h"
 
 #include "pdf/WorkerClient.h"
+#include "ui/PageView.h"
 
 #include <QAction>
 #include <QApplication>
@@ -9,14 +10,11 @@
 #include <QFileInfo>
 #include <QFont>
 #include <QIcon>
-#include <QImage>
 #include <QLabel>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
-#include <QPixmap>
-#include <QScrollArea>
-#include <QSizePolicy>
+#include <QSpinBox>
 #include <QStackedWidget>
 #include <QStatusBar>
 #include <QStyle>
@@ -24,7 +22,6 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
-#include <cmath>
 
 namespace {
 
@@ -120,15 +117,40 @@ MainWindow::MainWindow(const QString &workerProgram, QWidget *parent)
     connect(workerClient_, &WorkerClient::documentOpened, this, &MainWindow::handleDocumentOpened);
     connect(workerClient_, &WorkerClient::documentClosed, this, &MainWindow::handleDocumentClosed);
     connect(workerClient_, &WorkerClient::documentError, this, &MainWindow::handleDocumentError);
-    connect(workerClient_, &WorkerClient::pageRendered, this, &MainWindow::handlePageRendered);
-    connect(workerClient_, &WorkerClient::renderError, this, &MainWindow::handleRenderError);
     connect(workerClient_, &WorkerClient::errorOccurred, this, &MainWindow::handleWorkerError);
     connect(workerClient_, &WorkerClient::stopped, this, [this]() {
         if (documentOpen_ || openRequestId_ != 0 || closeRequestId_ != 0
-            || renderRequestId_ != 0 || !pendingOpenPath_.isEmpty()) {
+            || !pendingOpenPath_.isEmpty() || (pageView_ && pageView_->isRendering())) {
             handleWorkerError(tr("The document worker stopped unexpectedly."));
         }
     });
+
+    connect(pageView_, &PageView::pageChanged, this, [this](int) {
+        if (!documentOpen_) {
+            return;
+        }
+        pageRenderFailed_ = false;
+        hideError();
+        updateNavigationUi();
+        updateRenderStateUi();
+    });
+    connect(pageView_, &PageView::zoomChanged, this, [this](int) {
+        if (!documentOpen_) {
+            return;
+        }
+        pageRenderFailed_ = false;
+        hideError();
+        updateZoomUi();
+        updateRenderStateUi();
+    });
+    connect(pageView_, &PageView::renderStateChanged, this, [this](bool rendering) {
+        if (rendering && documentOpen_) {
+            pageRenderFailed_ = false;
+            hideError();
+        }
+        updateRenderStateUi();
+    });
+    connect(pageView_, &PageView::renderFailed, this, &MainWindow::handlePageRenderFailed);
 }
 
 void MainWindow::createActions()
@@ -161,7 +183,13 @@ void MainWindow::createActions()
         this);
     previousPageAction_->setObjectName(QStringLiteral("actionPreviousPage"));
     previousPageAction_->setShortcut(QKeySequence(Qt::Key_PageUp));
+    previousPageAction_->setStatusTip(tr("Show the previous page"));
     previousPageAction_->setEnabled(false);
+    connect(previousPageAction_, &QAction::triggered, this, [this]() {
+        if (pageView_ != nullptr) {
+            pageView_->previousPage();
+        }
+    });
 
     nextPageAction_ = new QAction(
         themedIcon(QStringLiteral("go-next"), QStyle::SP_ArrowRight, this),
@@ -169,27 +197,76 @@ void MainWindow::createActions()
         this);
     nextPageAction_->setObjectName(QStringLiteral("actionNextPage"));
     nextPageAction_->setShortcut(QKeySequence(Qt::Key_PageDown));
+    nextPageAction_->setStatusTip(tr("Show the next page"));
     nextPageAction_->setEnabled(false);
+    connect(nextPageAction_, &QAction::triggered, this, [this]() {
+        if (pageView_ != nullptr) {
+            pageView_->nextPage();
+        }
+    });
+
+    goToPageAction_ = new QAction(tr("Go to Page..."), this);
+    goToPageAction_->setObjectName(QStringLiteral("actionGoToPage"));
+    goToPageAction_->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_G));
+    goToPageAction_->setStatusTip(tr("Jump to a page number"));
+    goToPageAction_->setEnabled(false);
+    connect(goToPageAction_, &QAction::triggered, this, &MainWindow::focusPageNumber);
 
     zoomInAction_ = new QAction(themedIcon(QStringLiteral("zoom-in")), tr("Zoom In"), this);
     zoomInAction_->setObjectName(QStringLiteral("actionZoomIn"));
-    zoomInAction_->setShortcut(QKeySequence::ZoomIn);
+    zoomInAction_->setShortcuts(
+        {QKeySequence::ZoomIn, QKeySequence(Qt::CTRL | Qt::Key_Equal)});
+    zoomInAction_->setStatusTip(tr("Zoom in"));
     zoomInAction_->setEnabled(false);
+    connect(zoomInAction_, &QAction::triggered, this, [this]() {
+        if (pageView_ != nullptr) {
+            pageView_->zoomIn();
+        }
+    });
 
     zoomOutAction_ = new QAction(themedIcon(QStringLiteral("zoom-out")), tr("Zoom Out"), this);
     zoomOutAction_->setObjectName(QStringLiteral("actionZoomOut"));
     zoomOutAction_->setShortcut(QKeySequence::ZoomOut);
+    zoomOutAction_->setStatusTip(tr("Zoom out"));
     zoomOutAction_->setEnabled(false);
+    connect(zoomOutAction_, &QAction::triggered, this, [this]() {
+        if (pageView_ != nullptr) {
+            pageView_->zoomOut();
+        }
+    });
+
+    resetZoomAction_ = new QAction(tr("Reset Zoom"), this);
+    resetZoomAction_->setObjectName(QStringLiteral("actionResetZoom"));
+    resetZoomAction_->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_2));
+    resetZoomAction_->setStatusTip(tr("Show the page at 100% zoom"));
+    resetZoomAction_->setEnabled(false);
+    connect(resetZoomAction_, &QAction::triggered, this, [this]() {
+        if (pageView_ != nullptr) {
+            pageView_->resetZoom();
+        }
+    });
 
     fitPageAction_ = new QAction(tr("Fit Page"), this);
     fitPageAction_->setObjectName(QStringLiteral("actionFitPage"));
     fitPageAction_->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_0));
+    fitPageAction_->setStatusTip(tr("Fit the page in the view"));
     fitPageAction_->setEnabled(false);
+    connect(fitPageAction_, &QAction::triggered, this, [this]() {
+        if (pageView_ != nullptr) {
+            pageView_->fitPage();
+        }
+    });
 
     fitWidthAction_ = new QAction(tr("Fit Width"), this);
     fitWidthAction_->setObjectName(QStringLiteral("actionFitWidth"));
     fitWidthAction_->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_1));
+    fitWidthAction_->setStatusTip(tr("Fit the page width in the view"));
     fitWidthAction_->setEnabled(false);
+    connect(fitWidthAction_, &QAction::triggered, this, [this]() {
+        if (pageView_ != nullptr) {
+            pageView_->fitWidth();
+        }
+    });
 
     aboutAction_ = new QAction(tr("&About PDForge"), this);
     aboutAction_->setObjectName(QStringLiteral("actionAbout"));
@@ -209,9 +286,11 @@ void MainWindow::createMenus()
     viewMenu->setObjectName(QStringLiteral("viewMenu"));
     viewMenu->addAction(previousPageAction_);
     viewMenu->addAction(nextPageAction_);
+    viewMenu->addAction(goToPageAction_);
     viewMenu->addSeparator();
     viewMenu->addAction(zoomInAction_);
     viewMenu->addAction(zoomOutAction_);
+    viewMenu->addAction(resetZoomAction_);
     viewMenu->addSeparator();
     viewMenu->addAction(fitPageAction_);
     viewMenu->addAction(fitWidthAction_);
@@ -233,10 +312,31 @@ void MainWindow::createToolBar()
     toolBar->addSeparator();
     toolBar->addAction(previousPageAction_);
     toolBar->addAction(nextPageAction_);
+
+    pageNumberSpinBox_ = new QSpinBox(toolBar);
+    pageNumberSpinBox_->setObjectName(QStringLiteral("pageNumberSpinBox"));
+    pageNumberSpinBox_->setAccessibleName(tr("Page number"));
+    pageNumberSpinBox_->setToolTip(tr("Page number"));
+    pageNumberSpinBox_->setAlignment(Qt::AlignCenter);
+    pageNumberSpinBox_->setKeyboardTracking(false);
+    pageNumberSpinBox_->setRange(1, 1);
+    pageNumberSpinBox_->setValue(1);
+    pageNumberSpinBox_->setEnabled(false);
+    pageNumberSpinBox_->setMinimumWidth(84);
+    connect(pageNumberSpinBox_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int value) {
+        if (updatingPageSpinBox_ || pageView_ == nullptr) {
+            return;
+        }
+        pageView_->goToPage(value - 1);
+    });
+    toolBar->addWidget(pageNumberSpinBox_);
     toolBar->addSeparator();
+
     toolBar->addAction(zoomOutAction_);
     toolBar->addAction(zoomInAction_);
+    toolBar->addAction(resetZoomAction_);
     toolBar->addAction(fitWidthAction_);
+    toolBar->addAction(fitPageAction_);
 }
 
 void MainWindow::createCentralWidget()
@@ -248,13 +348,20 @@ void MainWindow::createCentralWidget()
     areaLayout->setContentsMargins(16, 12, 16, 16);
     areaLayout->setSpacing(8);
 
-    errorLabel_ = new QLabel(documentArea);
+    auto *errorArea = new QWidget(documentArea);
+    errorArea->setObjectName(QStringLiteral("documentErrorArea"));
+    errorArea->setFixedHeight(48);
+    auto *errorAreaLayout = new QVBoxLayout(errorArea);
+    errorAreaLayout->setContentsMargins(0, 0, 0, 0);
+
+    errorLabel_ = new QLabel(errorArea);
     errorLabel_->setObjectName(QStringLiteral("documentErrorLabel"));
     errorLabel_->setAlignment(Qt::AlignCenter);
     errorLabel_->setWordWrap(true);
     errorLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
     errorLabel_->hide();
-    areaLayout->addWidget(errorLabel_);
+    errorAreaLayout->addWidget(errorLabel_);
+    areaLayout->addWidget(errorArea);
 
     contentStack_ = new QStackedWidget(documentArea);
     contentStack_->setObjectName(QStringLiteral("documentStack"));
@@ -337,25 +444,21 @@ void MainWindow::createCentralWidget()
     infoLayout->addWidget(documentMetadataLabel_);
     pageLayout->addWidget(documentInfo_);
 
-    renderStatusLabel_ = new QLabel(pageDisplayArea_);
+    auto *renderStatusArea = new QWidget(pageDisplayArea_);
+    renderStatusArea->setObjectName(QStringLiteral("renderStatusArea"));
+    renderStatusArea->setFixedHeight(24);
+    auto *renderStatusLayout = new QVBoxLayout(renderStatusArea);
+    renderStatusLayout->setContentsMargins(0, 0, 0, 0);
+
+    renderStatusLabel_ = new QLabel(renderStatusArea);
     renderStatusLabel_->setObjectName(QStringLiteral("renderStatusLabel"));
     renderStatusLabel_->setAlignment(Qt::AlignCenter);
     renderStatusLabel_->hide();
-    pageLayout->addWidget(renderStatusLabel_);
+    renderStatusLayout->addWidget(renderStatusLabel_);
+    pageLayout->addWidget(renderStatusArea);
 
-    pageScrollArea_ = new QScrollArea(pageDisplayArea_);
-    pageScrollArea_->setObjectName(QStringLiteral("pageScrollArea"));
-    pageScrollArea_->setFrameShape(QFrame::NoFrame);
-    pageScrollArea_->setWidgetResizable(true);
-    pageScrollArea_->setAlignment(Qt::AlignCenter);
-
-    pageImageLabel_ = new QLabel(pageScrollArea_);
-    pageImageLabel_->setObjectName(QStringLiteral("pageImageLabel"));
-    pageImageLabel_->setAlignment(Qt::AlignCenter);
-    pageImageLabel_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-    pageImageLabel_->hide();
-    pageScrollArea_->setWidget(pageImageLabel_);
-    pageLayout->addWidget(pageScrollArea_, 1);
+    pageView_ = new PageView(workerClient_, pageDisplayArea_);
+    pageLayout->addWidget(pageView_, 1);
 
     contentStack_->addWidget(pageDisplayArea_);
     contentStack_->setCurrentIndex(0);
@@ -368,6 +471,14 @@ void MainWindow::createStatusArea()
     documentStatusLabel_ = new QLabel(tr("No document open"), this);
     documentStatusLabel_->setObjectName(QStringLiteral("documentStatusLabel"));
     statusBar()->addWidget(documentStatusLabel_, 1);
+
+    pageStatusLabel_ = new QLabel(tr("Page - / -"), this);
+    pageStatusLabel_->setObjectName(QStringLiteral("pageStatusLabel"));
+    statusBar()->addPermanentWidget(pageStatusLabel_);
+
+    zoomStatusLabel_ = new QLabel(tr("Zoom: -"), this);
+    zoomStatusLabel_->setObjectName(QStringLiteral("zoomStatusLabel"));
+    statusBar()->addPermanentWidget(zoomStatusLabel_);
 }
 
 void MainWindow::chooseDocument()
@@ -417,7 +528,7 @@ void MainWindow::continueOpening()
     }
 
     if (documentOpen_) {
-        clearRenderedPage();
+        clearPageView();
         setBusy(true);
         documentStatusLabel_->setText(tr("Closing current document..."));
         closeRequestId_ = workerClient_->closeDocument();
@@ -458,11 +569,14 @@ void MainWindow::handleDocumentOpened(
     pendingOpenPath_.clear();
     documentMetadata_ = metadata;
     documentOpen_ = true;
-    clearRenderedPage();
+    pageRenderFailed_ = false;
     setBusy(false);
     hideError();
     updateDocumentUi();
-    startPageRender();
+    pageView_->setDocument(metadata);
+    updateNavigationUi();
+    updateZoomUi();
+    updateRenderStateUi();
 }
 
 void MainWindow::handleDocumentClosed(quint64 requestId)
@@ -475,6 +589,8 @@ void MainWindow::handleDocumentClosed(quint64 requestId)
     documentOpen_ = false;
     documentMetadata_ = {};
     currentDocumentPath_.clear();
+    clearPageView();
+    pageRenderFailed_ = false;
     updateDocumentUi();
 
     if (!pendingOpenPath_.isEmpty()) {
@@ -504,6 +620,8 @@ void MainWindow::handleDocumentError(quint64 requestId, const QString &code,
     documentOpen_ = false;
     documentMetadata_ = {};
     currentDocumentPath_.clear();
+    clearPageView();
+    pageRenderFailed_ = false;
     setBusy(false);
     updateDocumentUi();
 
@@ -517,57 +635,18 @@ void MainWindow::handleDocumentError(quint64 requestId, const QString &code,
     }
 }
 
-void MainWindow::handlePageRendered(
-    quint64 requestId, const offlinepdf::protocol::RenderedImage &image)
+void MainWindow::handlePageRenderFailed(int pageIndex, const QString &code,
+                                        const QString &message)
 {
-    if (requestId != renderRequestId_) {
-        return;
-    }
-    renderRequestId_ = 0;
     if (!documentOpen_) {
         return;
     }
 
-    const qint64 expectedBytes = static_cast<qint64>(image.stride) * image.height;
-    if (image.pageIndex != 0 || image.width <= 0 || image.height <= 0 || image.stride <= 0
-        || expectedBytes <= 0 || image.pixels.size() != expectedBytes) {
-        showRenderFailure(tr("The worker returned an invalid page image."));
-        return;
-    }
-
-    auto *buffer = new QByteArray(image.pixels);
-    QImage rendered(
-        reinterpret_cast<uchar *>(const_cast<char *>(buffer->constData())),
-        image.width,
-        image.height,
-        image.stride,
-        QImage::Format_ARGB32,
-        [](void *data) { delete static_cast<QByteArray *>(data); },
-        buffer);
-    if (rendered.isNull()) {
-        showRenderFailure(tr("The rendered page image could not be decoded."));
-        return;
-    }
-
-    rendered.setDevicePixelRatio(renderScale_);
-    renderStatusLabel_->hide();
-    pageImageLabel_->setPixmap(QPixmap::fromImage(rendered));
-    pageImageLabel_->show();
-    hideError();
-}
-
-void MainWindow::handleRenderError(quint64 requestId, const QString &code, const QString &message)
-{
-    if (requestId != renderRequestId_) {
-        return;
-    }
-    renderRequestId_ = 0;
-    if (!documentOpen_) {
-        return;
-    }
-
-    showRenderFailure(
-        tr("Could not render page 1: %1").arg(renderErrorMessage(code, message)));
+    pageRenderFailed_ = true;
+    updateRenderStateUi();
+    showError(tr("Could not render page %1: %2")
+                  .arg(pageIndex + 1)
+                  .arg(renderErrorMessage(code, message)));
 }
 
 void MainWindow::handleWorkerError(const QString &message)
@@ -578,6 +657,8 @@ void MainWindow::handleWorkerError(const QString &message)
     documentOpen_ = false;
     documentMetadata_ = {};
     currentDocumentPath_.clear();
+    clearPageView();
+    pageRenderFailed_ = false;
     setBusy(false);
     updateDocumentUi();
     showError(message.isEmpty() ? tr("The document worker stopped unexpectedly.") : message);
@@ -590,7 +671,8 @@ void MainWindow::closeDocument()
     }
 
     hideError();
-    clearRenderedPage();
+    clearPageView();
+    pageRenderFailed_ = false;
     setBusy(true);
     documentStatusLabel_->setText(tr("Closing document..."));
     closeRequestId_ = workerClient_->closeDocument();
@@ -599,96 +681,110 @@ void MainWindow::closeDocument()
     }
 }
 
-void MainWindow::startPageRender()
+void MainWindow::clearPageView()
 {
-    clearRenderedPage();
-    if (!documentOpen_ || documentMetadata_.pageCount <= 0) {
-        return;
-    }
-
-    renderStatusLabel_->setText(tr("Rendering page 1..."));
-    renderStatusLabel_->show();
-    renderScale_ = devicePixelRatioF() > 0.0 ? devicePixelRatioF() : 1.0;
-    const QSize bounds = renderBounds();
-    renderRequestId_ = workerClient_->renderPage(0, bounds.width(), bounds.height());
-    if (renderRequestId_ == 0) {
-        renderRequestId_ = 0;
-        showRenderFailure(tr("Could not start rendering page 1."));
+    if (pageView_ != nullptr) {
+        pageView_->clearDocument();
     }
 }
 
-void MainWindow::clearRenderedPage()
+void MainWindow::focusPageNumber()
 {
-    renderRequestId_ = 0;
-    if (pageImageLabel_ != nullptr) {
-        pageImageLabel_->clear();
-        pageImageLabel_->hide();
+    if (pageNumberSpinBox_ == nullptr || !pageNumberSpinBox_->isEnabled()) {
+        return;
     }
-    if (renderStatusLabel_ != nullptr) {
+    pageNumberSpinBox_->setFocus(Qt::ShortcutFocusReason);
+    pageNumberSpinBox_->selectAll();
+}
+
+void MainWindow::updateNavigationUi()
+{
+    const bool hasDocument = documentOpen_ && documentMetadata_.pageCount > 0;
+    const int currentPage = pageView_ != nullptr ? pageView_->currentPage() : -1;
+    const int pageCount = documentMetadata_.pageCount;
+
+    previousPageAction_->setEnabled(hasDocument && !busy_ && currentPage > 0);
+    nextPageAction_->setEnabled(hasDocument && !busy_ && currentPage + 1 < pageCount);
+    goToPageAction_->setEnabled(hasDocument && !busy_);
+
+    updatingPageSpinBox_ = true;
+    pageNumberSpinBox_->setRange(1, std::max(1, pageCount));
+    if (hasDocument) {
+        const int shownPage =
+            std::clamp(currentPage >= 0 ? currentPage + 1 : 1, 1, std::max(1, pageCount));
+        pageNumberSpinBox_->setValue(shownPage);
+    } else {
+        pageNumberSpinBox_->setValue(1);
+    }
+    pageNumberSpinBox_->setEnabled(hasDocument);
+    updatingPageSpinBox_ = false;
+
+    if (hasDocument) {
+        const int shownPage = currentPage >= 0 ? currentPage + 1 : 1;
+        pageStatusLabel_->setText(tr("Page %1 / %2").arg(shownPage).arg(pageCount));
+    } else {
+        pageStatusLabel_->setText(tr("Page - / -"));
+    }
+}
+
+void MainWindow::updateZoomUi()
+{
+    const bool hasDocument = documentOpen_ && documentMetadata_.pageCount > 0;
+    const bool canZoomIn = hasDocument && pageView_ != nullptr && pageView_->canZoomIn();
+    const bool canZoomOut = hasDocument && pageView_ != nullptr && pageView_->canZoomOut();
+
+    zoomInAction_->setEnabled(canZoomIn && !busy_);
+    zoomOutAction_->setEnabled(canZoomOut && !busy_);
+    resetZoomAction_->setEnabled(hasDocument && !busy_);
+    fitPageAction_->setEnabled(hasDocument && !busy_);
+    fitWidthAction_->setEnabled(hasDocument && !busy_);
+
+    if (hasDocument && pageView_ != nullptr) {
+        zoomStatusLabel_->setText(tr("Zoom: %1%").arg(pageView_->zoomPercent()));
+    } else {
+        zoomStatusLabel_->setText(tr("Zoom: -"));
+    }
+}
+
+void MainWindow::updateRenderStateUi()
+{
+    if (renderStatusLabel_ == nullptr) {
+        return;
+    }
+    if (!documentOpen_ || pageView_ == nullptr) {
+        renderStatusLabel_->clear();
+        renderStatusLabel_->hide();
+        return;
+    }
+
+    if (pageRenderFailed_) {
+        const int page = pageView_->currentPage() >= 0 ? pageView_->currentPage() + 1 : 1;
+        renderStatusLabel_->setText(tr("Page %1 could not be rendered.").arg(page));
+        renderStatusLabel_->show();
+    } else if (pageView_->isRendering()) {
+        const int page = pageView_->currentPage() >= 0 ? pageView_->currentPage() + 1 : 1;
+        renderStatusLabel_->setText(tr("Rendering page %1...").arg(page));
+        renderStatusLabel_->show();
+    } else {
         renderStatusLabel_->clear();
         renderStatusLabel_->hide();
     }
 }
 
-void MainWindow::showRenderFailure(const QString &message)
-{
-    if (pageImageLabel_ != nullptr) {
-        pageImageLabel_->clear();
-        pageImageLabel_->hide();
-    }
-    if (renderStatusLabel_ != nullptr) {
-        renderStatusLabel_->setText(tr("Page 1 could not be rendered."));
-        renderStatusLabel_->show();
-    }
-    showError(message);
-}
-
-QSize MainWindow::renderBounds() const
-{
-    QSize viewportSize = pageScrollArea_->viewport()->size();
-    if (viewportSize.width() < 128 || viewportSize.height() < 128) {
-        viewportSize = QSize(std::max(640, width() - 96), std::max(480, height() - 180));
-    }
-
-    const qreal scale = devicePixelRatioF() > 0.0 ? devicePixelRatioF() : 1.0;
-    const int deviceWidth =
-        std::max(1, static_cast<int>(std::lround(viewportSize.width() * scale)));
-    const int deviceHeight =
-        std::max(1, static_cast<int>(std::lround(viewportSize.height() * scale)));
-    int maxWidth = std::clamp(deviceWidth, 1,
-                              offlinepdf::protocol::kMaxRenderDimension);
-    int maxHeight = std::clamp(deviceHeight, 1,
-                               offlinepdf::protocol::kMaxRenderDimension);
-    const qint64 pixels = static_cast<qint64>(maxWidth) * maxHeight;
-    if (pixels > offlinepdf::protocol::kMaxRenderPixels) {
-        const double factor = std::sqrt(static_cast<double>(offlinepdf::protocol::kMaxRenderPixels)
-                                        / static_cast<double>(pixels));
-        maxWidth = std::max(1, static_cast<int>(std::floor(maxWidth * factor)));
-        maxHeight = std::max(1, static_cast<int>(std::floor(maxHeight * factor)));
-        while (static_cast<qint64>(maxWidth) * maxHeight
-               > offlinepdf::protocol::kMaxRenderPixels) {
-            if (maxWidth > 1) {
-                --maxWidth;
-            } else if (maxHeight > 1) {
-                --maxHeight;
-            } else {
-                break;
-            }
-        }
-    }
-    return QSize(maxWidth, maxHeight);
-}
-
 void MainWindow::updateDocumentUi()
 {
     if (!documentOpen_) {
-        clearRenderedPage();
+        clearPageView();
         contentStack_->setCurrentIndex(0);
         emptyState_->show();
         documentInfo_->hide();
         closeAction_->setEnabled(false);
         setWindowTitle(tr("PDForge"));
         documentStatusLabel_->setText(tr("No document open"));
+        pageRenderFailed_ = false;
+        updateNavigationUi();
+        updateZoomUi();
+        updateRenderStateUi();
         return;
     }
 
@@ -711,6 +807,9 @@ void MainWindow::updateDocumentUi()
     emptyState_->hide();
     documentInfo_->show();
     closeAction_->setEnabled(!busy_);
+    updateNavigationUi();
+    updateZoomUi();
+    updateRenderStateUi();
 }
 
 void MainWindow::setBusy(bool busy)
@@ -718,6 +817,8 @@ void MainWindow::setBusy(bool busy)
     busy_ = busy;
     openAction_->setEnabled(!busy_);
     closeAction_->setEnabled(documentOpen_ && !busy_);
+    updateNavigationUi();
+    updateZoomUi();
 }
 
 void MainWindow::showError(const QString &message)

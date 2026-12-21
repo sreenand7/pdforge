@@ -11,6 +11,8 @@
 #include <QtEndian>
 #include <QtTest>
 
+#include <array>
+
 using offlinepdf::protocol::Frame;
 using offlinepdf::protocol::FrameReader;
 using offlinepdf::protocol::MessageType;
@@ -134,6 +136,17 @@ Frame renderPageRequest(quint64 requestId, int pageIndex, int maxWidth, int maxH
     };
 }
 
+Frame renderTileRequest(quint64 requestId,
+                        const offlinepdf::protocol::RenderTileRequest &request)
+{
+    return Frame{
+        offlinepdf::protocol::kVersion,
+        MessageType::RenderTile,
+        requestId,
+        offlinepdf::protocol::renderTilePayload(request),
+    };
+}
+
 void verifyPixel(const offlinepdf::protocol::RenderedImage &image, int x, int y,
                  int red, int green, int blue)
 {
@@ -173,7 +186,9 @@ private slots:
     void reportsDistinctDocumentOpenErrors();
     void rejectsInvalidOpenDocumentPayload();
     void rendersPagesAndValidatesPixelData();
+    void rendersTilesAndValidatesPixelData();
     void rejectsInvalidRenderRequestsAndResourceLimits();
+    void rejectsInvalidTileRequestsAndResourceLimits();
     void closesWhileRenderingPending();
 };
 
@@ -566,6 +581,97 @@ void WorkerProcessTest::rendersPagesAndValidatesPixelData()
     QCOMPARE(process.exitCode(), 0);
 }
 
+void WorkerProcessTest::rendersTilesAndValidatesPixelData()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+
+    const QSizeF pageSize(200.0, 100.0);
+    const QByteArray content = QByteArrayLiteral(
+        "1 0 0 rg 0 50 100 50 re f\n"
+        "0 1 0 rg 100 50 100 50 re f\n"
+        "0 0 1 rg 0 0 100 50 re f\n"
+        "1 1 0 rg 100 0 100 50 re f\n");
+    const QString path = directory.filePath(QStringLiteral("quadrants.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(
+        path, offlinepdf::test::makePdfWithPageContents(QList<QSizeF>{pageSize},
+                                                        QList<QByteArray>{content})));
+
+    QProcess process;
+    QVERIFY(startWorker(process));
+    FrameReader reader;
+    QVERIFY(performHandshake(process, reader));
+
+    Frame response;
+    QVERIFY(sendFrame(process, openDocumentRequest(90, path)));
+    QVERIFY(readFrame(process, reader, response));
+    QCOMPARE(response.type, MessageType::DocumentMetadata);
+
+    QVERIFY(sendFrame(process, renderTileRequest(
+                                  91, offlinepdf::protocol::RenderTileRequest{0, 200, 100, 100, 0, 100, 50})));
+    QVERIFY(readFrame(process, reader, response, 5000));
+    QCOMPARE(response.type, MessageType::RenderedTile);
+    QCOMPARE(response.requestId, quint64(91));
+
+    offlinepdf::protocol::RenderedTile tile;
+    QString error;
+    QVERIFY(offlinepdf::protocol::parseRenderedTilePayload(response.payload, tile, &error));
+    QCOMPARE(tile.pageIndex, 0);
+    QCOMPARE(tile.pageWidth, 200);
+    QCOMPARE(tile.pageHeight, 100);
+    QCOMPARE(tile.x, 100);
+    QCOMPARE(tile.y, 0);
+    QCOMPARE(tile.width, 100);
+    QCOMPARE(tile.height, 50);
+    QCOMPARE(tile.stride, 100 * 4);
+    QCOMPARE(tile.pixels.size(), 100 * 50 * 4);
+    const auto readTilePixel = [&tile](int x, int y) {
+        const qsizetype offset = static_cast<qsizetype>(y) * tile.stride + x * 4;
+        return std::array<int, 3>{
+            static_cast<quint8>(tile.pixels.at(offset + 2)),
+            static_cast<quint8>(tile.pixels.at(offset + 1)),
+            static_cast<quint8>(tile.pixels.at(offset)),
+        };
+    };
+    QCOMPARE(readTilePixel(50, 25)[0], 0);
+    QCOMPARE(readTilePixel(50, 25)[1], 255);
+    QCOMPARE(readTilePixel(50, 25)[2], 0);
+
+    QVERIFY(sendFrame(process, renderTileRequest(
+                                  92, offlinepdf::protocol::RenderTileRequest{0, 200, 100, 50, 0, 100, 100})));
+    QVERIFY(readFrame(process, reader, response, 5000));
+    QCOMPARE(response.type, MessageType::RenderedTile);
+    QVERIFY(offlinepdf::protocol::parseRenderedTilePayload(response.payload, tile, &error));
+    QCOMPARE(tile.width, 100);
+    QCOMPARE(tile.height, 100);
+    const auto readPixelAgain = [&tile](int x, int y) {
+        const qsizetype offset = static_cast<qsizetype>(y) * tile.stride + x * 4;
+        return std::array<int, 3>{
+            static_cast<quint8>(tile.pixels.at(offset + 2)),
+            static_cast<quint8>(tile.pixels.at(offset + 1)),
+            static_cast<quint8>(tile.pixels.at(offset)),
+        };
+    };
+    QCOMPARE(readPixelAgain(25, 25)[0], 255);
+    QCOMPARE(readPixelAgain(25, 25)[1], 0);
+    QCOMPARE(readPixelAgain(25, 25)[2], 0);
+    QCOMPARE(readPixelAgain(75, 25)[0], 0);
+    QCOMPARE(readPixelAgain(75, 25)[1], 255);
+    QCOMPARE(readPixelAgain(75, 25)[2], 0);
+    QCOMPARE(readPixelAgain(25, 75)[0], 0);
+    QCOMPARE(readPixelAgain(25, 75)[1], 0);
+    QCOMPARE(readPixelAgain(25, 75)[2], 255);
+    QCOMPARE(readPixelAgain(75, 75)[0], 255);
+    QCOMPARE(readPixelAgain(75, 75)[1], 255);
+    QCOMPARE(readPixelAgain(75, 75)[2], 0);
+
+    QVERIFY(sendFrame(process, Frame{
+        offlinepdf::protocol::kVersion, MessageType::Shutdown, 93, {}}));
+    QVERIFY(readFrame(process, reader, response));
+    QCOMPARE(response.type, MessageType::ShutdownAck);
+    QVERIFY(process.waitForFinished(3000));
+}
+
 void WorkerProcessTest::rejectsInvalidRenderRequestsAndResourceLimits()
 {
     QTemporaryDir directory;
@@ -625,6 +731,87 @@ void WorkerProcessTest::rejectsInvalidRenderRequestsAndResourceLimits()
     QVERIFY(offlinepdf::protocol::parseRenderedPagePayload(response.payload, image, &error));
     QCOMPARE(image.width, 100);
     QCOMPARE(image.height, 100);
+
+    process.kill();
+    QVERIFY(process.waitForFinished(3000));
+}
+
+void WorkerProcessTest::rejectsInvalidTileRequestsAndResourceLimits()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+
+    const QString path = directory.filePath(QStringLiteral("square.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(
+        path, offlinepdf::test::makePdf(QSizeF(100.0, 100.0))));
+
+    QProcess process;
+    QVERIFY(startWorker(process));
+    FrameReader reader;
+    QVERIFY(performHandshake(process, reader));
+
+    const auto tile = [](int pageIndex, int pageWidth, int pageHeight, int x, int y, int width,
+                         int height) {
+        return offlinepdf::protocol::RenderTileRequest{pageIndex, pageWidth, pageHeight, x, y,
+                                                       width, height};
+    };
+
+    QVERIFY(expectError(process, reader, 100, renderTileRequest(100, tile(0, 100, 100, 0, 0, 10, 10)),
+                        QStringLiteral("no_document_open")));
+
+    Frame response;
+    QVERIFY(sendFrame(process, openDocumentRequest(101, path)));
+    QVERIFY(readFrame(process, reader, response));
+    QCOMPARE(response.type, MessageType::DocumentMetadata);
+
+    QVERIFY(expectError(process, reader, 102,
+                        renderTileRequest(102, tile(-1, 100, 100, 0, 0, 10, 10)),
+                        QStringLiteral("invalid_page")));
+    QVERIFY(expectError(process, reader, 103,
+                        renderTileRequest(103, tile(1, 100, 100, 0, 0, 10, 10)),
+                        QStringLiteral("invalid_page")));
+    QVERIFY(expectError(
+        process, reader, 104,
+        Frame{offlinepdf::protocol::kVersion, MessageType::RenderTile, 104, "{}"},
+        QStringLiteral("invalid_payload")));
+    QVERIFY(expectError(process, reader, 105,
+                        renderTileRequest(105, tile(0, 100, 100, 0, 0, 0, 10)),
+                        QStringLiteral("invalid_payload")));
+    QVERIFY(expectError(process, reader, 106,
+                        renderTileRequest(106, tile(0, 100, 100, 95, 0, 10, 10)),
+                        QStringLiteral("invalid_payload")));
+    QVERIFY(expectError(
+        process, reader, 107,
+        renderTileRequest(107, tile(0, offlinepdf::protocol::kMaxTileCanvasDimension + 1, 100,
+                                    0, 0, 10, 10)),
+        QStringLiteral("resource_limit")));
+    QVERIFY(expectError(
+        process, reader, 108,
+        renderTileRequest(108, tile(0, 16384, 16384, 0, 0, 10, 10)),
+        QStringLiteral("resource_limit")));
+    QVERIFY(expectError(
+        process, reader, 109,
+        renderTileRequest(109, tile(0, 5000, 10, 0, 0,
+                                    offlinepdf::protocol::kMaxRenderDimension + 1, 1)),
+        QStringLiteral("resource_limit")));
+    QVERIFY(expectError(
+        process, reader, 110,
+        renderTileRequest(110, tile(0, 4096, 4096, 0, 0, 4096, 4096)),
+        QStringLiteral("resource_limit")));
+    QCOMPARE(process.state(), QProcess::Running);
+
+    QVERIFY(sendFrame(process, renderTileRequest(111, tile(0, 100, 100, 50, 50, 50, 50))));
+    QVERIFY(readFrame(process, reader, response));
+    QCOMPARE(response.type, MessageType::RenderedTile);
+    QCOMPARE(response.requestId, quint64(111));
+
+    offlinepdf::protocol::RenderedTile rendered;
+    QString error;
+    QVERIFY(offlinepdf::protocol::parseRenderedTilePayload(response.payload, rendered, &error));
+    QCOMPARE(rendered.width, 50);
+    QCOMPARE(rendered.height, 50);
+    QCOMPARE(rendered.x, 50);
+    QCOMPARE(rendered.y, 50);
 
     process.kill();
     QVERIFY(process.waitForFinished(3000));

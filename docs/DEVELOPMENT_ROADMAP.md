@@ -21,13 +21,15 @@ Research and decisions are recorded in `docs/research/PHASE_0_RESEARCH.md` and `
 - [x] Pinned PDFium build and smoke test.
 - [x] Open and close a PDF through a file dialog, display page metadata, and report common errors.
 - [x] Display the first page through the worker.
-- [ ] Previous/next page navigation and page jump.
-- [ ] Zoom controls and fit modes.
-- [ ] Bounded cache, request coalescing, stale-result discard, and tiles where needed.
-- [ ] Render limits and worker timeout tests.
-- [ ] Build/test instructions and offline verification.
+- [x] Previous/next page navigation and page jump.
+- [x] Zoom controls and fit modes.
+- [x] Bounded cache, request coalescing, stale-result discard, and tiles where needed.
+- [x] Render limits and worker timeout tests.
+- [x] Build/test instructions and offline verification.
 
 **Exit criteria:** the application opens and displays ordinary unencrypted PDFs, navigation and zoom work, malformed input produces clear errors, and PDF parsing stays outside the UI process.
+
+Phase 1 is complete. Build, test, run, and network-disabled verification instructions are documented in `README.md`; PDFium remains confined to `src/worker`.
 
 ## Phase 2: Core reader
 

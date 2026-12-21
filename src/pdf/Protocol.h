@@ -21,6 +21,9 @@ inline constexpr int kMaxRenderPixels = 8 * 1024 * 1024;
 inline constexpr qsizetype kMaxRenderPixelBytes =
     static_cast<qsizetype>(kMaxRenderPixels) * 4;
 inline constexpr qsizetype kRenderedPageHeaderSize = 24;
+inline constexpr int kMaxTileCanvasDimension = 16384;
+inline constexpr qint64 kMaxTileCanvasPixels = 64LL * 1024LL * 1024LL;
+inline constexpr qsizetype kRenderedTileHeaderSize = 40;
 
 enum class MessageType : quint16 {
     Handshake = 1,
@@ -36,6 +39,8 @@ enum class MessageType : quint16 {
     DocumentClosed = 11,
     RenderPage = 12,
     RenderedPage = 13,
+    RenderTile = 14,
+    RenderedTile = 15,
 };
 
 enum class PixelFormat : quint8 {
@@ -60,6 +65,29 @@ struct RenderPageRequest {
 
 struct RenderedImage {
     int pageIndex = 0;
+    int width = 0;
+    int height = 0;
+    int stride = 0;
+    PixelFormat format = PixelFormat::Bgra8888;
+    QByteArray pixels;
+};
+
+struct RenderTileRequest {
+    int pageIndex = 0;
+    int pageWidth = 0;
+    int pageHeight = 0;
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+};
+
+struct RenderedTile {
+    int pageIndex = 0;
+    int pageWidth = 0;
+    int pageHeight = 0;
+    int x = 0;
+    int y = 0;
     int width = 0;
     int height = 0;
     int stride = 0;
@@ -115,7 +143,18 @@ std::optional<QByteArray> renderedPagePayload(int pageIndex, int width, int heig
 bool parseRenderedPagePayload(QByteArray payload, RenderedImage &image,
                               QString *error = nullptr);
 
+QByteArray renderTilePayload(const RenderTileRequest &request);
+bool parseRenderTilePayload(const QByteArray &payload, RenderTileRequest &request,
+                            QString *error = nullptr);
+std::optional<QByteArray> renderedTilePayload(const RenderedTile &tile);
+std::optional<QByteArray> renderedTilePayload(int pageIndex, int pageWidth, int pageHeight,
+                                              int x, int y, int width, int height, int stride,
+                                              PixelFormat format, QByteArrayView pixels);
+bool parseRenderedTilePayload(QByteArray payload, RenderedTile &tile,
+                              QString *error = nullptr);
+
 } // namespace offlinepdf::protocol
 
 Q_DECLARE_METATYPE(offlinepdf::protocol::DocumentMetadata)
 Q_DECLARE_METATYPE(offlinepdf::protocol::RenderedImage)
+Q_DECLARE_METATYPE(offlinepdf::protocol::RenderedTile)

@@ -280,6 +280,44 @@ int main(int argc, char *argv[])
             });
             return;
         }
+        case MessageType::RenderTile: {
+            if (!handshakeComplete) {
+                sendError(frame.requestId, QStringLiteral("handshake_required"),
+                          QStringLiteral("Handshake is required before other requests"));
+                return;
+            }
+            if (!document.isOpen()) {
+                sendError(frame.requestId, QStringLiteral("no_document_open"),
+                          QStringLiteral("No document is open."));
+                return;
+            }
+
+            offlinepdf::protocol::RenderTileRequest request;
+            QString parseError;
+            if (!offlinepdf::protocol::parseRenderTilePayload(frame.payload, request,
+                                                              &parseError)) {
+                sendError(frame.requestId, QStringLiteral("invalid_payload"), parseError);
+                return;
+            }
+
+            QByteArray tilePayload;
+            QString errorCode;
+            QString errorMessage;
+            if (!document.renderTile(request.pageIndex, request.pageWidth, request.pageHeight,
+                                     request.x, request.y, request.width, request.height,
+                                     &tilePayload, &errorCode, &errorMessage)) {
+                sendError(frame.requestId, errorCode, errorMessage);
+                return;
+            }
+
+            sendFrame(Frame{
+                offlinepdf::protocol::kVersion,
+                MessageType::RenderedTile,
+                frame.requestId,
+                tilePayload,
+            });
+            return;
+        }
         case MessageType::Shutdown:
             if (!handshakeComplete) {
                 sendError(frame.requestId, QStringLiteral("handshake_required"),

@@ -29,6 +29,10 @@ private slots:
     void rejectsInvalidRenderPagePayloads();
     void roundTripsRenderedPagePayload();
     void rejectsInvalidRenderedPagePayloads();
+    void roundTripsRenderTilePayload();
+    void rejectsInvalidRenderTilePayloads();
+    void roundTripsRenderedTilePayload();
+    void rejectsInvalidRenderedTilePayloads();
 };
 
 void ProtocolTest::roundTripsFrameInPartialReads()
@@ -388,6 +392,185 @@ void ProtocolTest::rejectsInvalidRenderedPagePayloads()
               0, 0, 1, 0, offlinepdf::protocol::PixelFormat::Bgra8888,
               QByteArrayView())
                .has_value());
+}
+
+QByteArray rawTileHeader(quint8 format, int pageIndex, int pageWidth, int pageHeight, int x,
+                         int y, int width, int height, int stride)
+{
+    QByteArray payload(offlinepdf::protocol::kRenderedTileHeaderSize, '\0');
+    payload.replace(0, 4, "TIL1");
+    payload[4] = static_cast<char>(format);
+    qToBigEndian(static_cast<quint32>(pageIndex), payload.data() + 8);
+    qToBigEndian(static_cast<quint32>(x), payload.data() + 12);
+    qToBigEndian(static_cast<quint32>(y), payload.data() + 16);
+    qToBigEndian(static_cast<quint32>(width), payload.data() + 20);
+    qToBigEndian(static_cast<quint32>(height), payload.data() + 24);
+    qToBigEndian(static_cast<quint32>(stride), payload.data() + 28);
+    qToBigEndian(static_cast<quint32>(pageWidth), payload.data() + 32);
+    qToBigEndian(static_cast<quint32>(pageHeight), payload.data() + 36);
+    return payload;
+}
+
+void ProtocolTest::roundTripsRenderTilePayload()
+{
+    const offlinepdf::protocol::RenderTileRequest original{3, 2048, 1536, 512, 1024, 512, 512};
+    const QByteArray payload = offlinepdf::protocol::renderTilePayload(original);
+
+    offlinepdf::protocol::RenderTileRequest decoded;
+    QString error;
+    QVERIFY(offlinepdf::protocol::parseRenderTilePayload(payload, decoded, &error));
+    QCOMPARE(decoded.pageIndex, 3);
+    QCOMPARE(decoded.pageWidth, 2048);
+    QCOMPARE(decoded.pageHeight, 1536);
+    QCOMPARE(decoded.x, 512);
+    QCOMPARE(decoded.y, 1024);
+    QCOMPARE(decoded.width, 512);
+    QCOMPARE(decoded.height, 512);
+}
+
+void ProtocolTest::rejectsInvalidRenderTilePayloads()
+{
+    offlinepdf::protocol::RenderTileRequest decoded;
+    QString error;
+
+    QVERIFY(!offlinepdf::protocol::parseRenderTilePayload(
+        offlinepdf::protocol::encodeJsonObject(QJsonObject{}), decoded, &error));
+    QVERIFY(!error.isEmpty());
+
+    const auto rawTile = [](int pageIndex, int pageWidth, int pageHeight, int x, int y,
+                            int width, int height) {
+        return rawJson(QJsonObject{
+            {QStringLiteral("pageIndex"), pageIndex},
+            {QStringLiteral("pageWidth"), pageWidth},
+            {QStringLiteral("pageHeight"), pageHeight},
+            {QStringLiteral("x"), x},
+            {QStringLiteral("y"), y},
+            {QStringLiteral("width"), width},
+            {QStringLiteral("height"), height},
+        });
+    };
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseRenderTilePayload(
+        rawTile(0, 0, 100, 0, 0, 10, 10), decoded, &error));
+    QVERIFY(!error.isEmpty());
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseRenderTilePayload(
+        rawTile(0, 100, 100, -1, 0, 10, 10), decoded, &error));
+    QVERIFY(!error.isEmpty());
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseRenderTilePayload(
+        rawTile(0, 100, 100, 95, 0, 10, 10), decoded, &error));
+    QVERIFY(error.contains(QStringLiteral("bounds")));
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseRenderTilePayload(
+        rawTile(0, 100, 100, 0, 0, 0, 10), decoded, &error));
+    QVERIFY(!error.isEmpty());
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseRenderTilePayload(
+        rawJson(QJsonObject{
+            {QStringLiteral("pageIndex"), 0},
+            {QStringLiteral("pageWidth"), 100},
+            {QStringLiteral("pageHeight"), 100},
+            {QStringLiteral("x"), 0},
+            {QStringLiteral("y"), 0},
+            {QStringLiteral("width"), 10.5},
+            {QStringLiteral("height"), 10},
+        }),
+        decoded, &error));
+    QVERIFY(!error.isEmpty());
+}
+
+void ProtocolTest::roundTripsRenderedTilePayload()
+{
+    QByteArray pixels(2 * 2 * 4, '\0');
+    pixels[0] = char(0xFF);
+    pixels[7] = char(0x20);
+
+    const std::optional<QByteArray> encoded = offlinepdf::protocol::renderedTilePayload(
+        0, 100, 200, 10, 20, 2, 2, 8, offlinepdf::protocol::PixelFormat::Bgra8888,
+        QByteArrayView(pixels));
+    QVERIFY(encoded.has_value());
+    QVERIFY(encoded->size() == offlinepdf::protocol::kRenderedTileHeaderSize + pixels.size());
+
+    offlinepdf::protocol::RenderedTile decoded;
+    QString error;
+    QByteArray payloadCopy = *encoded;
+    QVERIFY(offlinepdf::protocol::parseRenderedTilePayload(std::move(payloadCopy), decoded,
+                                                           &error));
+    QCOMPARE(decoded.pageIndex, 0);
+    QCOMPARE(decoded.pageWidth, 100);
+    QCOMPARE(decoded.pageHeight, 200);
+    QCOMPARE(decoded.x, 10);
+    QCOMPARE(decoded.y, 20);
+    QCOMPARE(decoded.width, 2);
+    QCOMPARE(decoded.height, 2);
+    QCOMPARE(decoded.stride, 8);
+    QCOMPARE(decoded.pixels, pixels);
+}
+
+void ProtocolTest::rejectsInvalidRenderedTilePayloads()
+{
+    offlinepdf::protocol::RenderedTile decoded;
+    QString error;
+
+    QVERIFY(!offlinepdf::protocol::parseRenderedTilePayload(QByteArray("short"), decoded,
+                                                            &error));
+    QVERIFY(!error.isEmpty());
+
+    QByteArray badMagic = rawTileHeader(1, 0, 100, 100, 0, 0, 1, 1, 4);
+    badMagic.replace(0, 4, "NOPE");
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseRenderedTilePayload(std::move(badMagic), decoded,
+                                                            &error));
+    QVERIFY(!error.isEmpty());
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseRenderedTilePayload(
+        rawTileHeader(2, 0, 100, 100, 0, 0, 1, 1, 4), decoded, &error));
+    QVERIFY(!error.isEmpty());
+
+    QByteArray nonZeroReserved = rawTileHeader(1, 0, 100, 100, 0, 0, 1, 1, 4);
+    nonZeroReserved[7] = 1;
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseRenderedTilePayload(std::move(nonZeroReserved), decoded,
+                                                            &error));
+    QVERIFY(!error.isEmpty());
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseRenderedTilePayload(
+        rawTileHeader(1, 0, 100, 100, 99, 0, 2, 1, 8), decoded, &error));
+    QVERIFY(error.contains(QStringLiteral("bounds")));
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseRenderedTilePayload(
+        rawTileHeader(1, 0, offlinepdf::protocol::kMaxTileCanvasDimension + 1, 100, 0, 0, 1, 1,
+                      4),
+        decoded, &error));
+    QVERIFY(error.contains(QStringLiteral("out of range")));
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseRenderedTilePayload(
+        rawTileHeader(1, 0, 16384, 16384, 0, 0, 1, 1, 4), decoded, &error));
+    QVERIFY(error.contains(QStringLiteral("canvas pixel limit")));
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseRenderedTilePayload(
+        rawTileHeader(1, 0, 100, 100, 0, 0, 1, 1, 4), decoded, &error));
+    QVERIFY(error.contains(QStringLiteral("buffer size")));
+
+    offlinepdf::protocol::RenderedTile emptyTile;
+    emptyTile.pageWidth = 1;
+    emptyTile.pageHeight = 1;
+    emptyTile.width = 1;
+    emptyTile.height = 1;
+    emptyTile.stride = 4;
+    emptyTile.pixels = QByteArray(3, '\0');
+    QVERIFY(!offlinepdf::protocol::renderedTilePayload(emptyTile).has_value());
 }
 
 QTEST_GUILESS_MAIN(ProtocolTest)

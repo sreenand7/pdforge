@@ -1,5 +1,6 @@
 #include "PdfFixtures.h"
 #include "ui/MainWindow.h"
+#include "ui/PageView.h"
 
 #include <QAction>
 #include <QColor>
@@ -11,6 +12,7 @@
 #include <QMenuBar>
 #include <QSet>
 #include <QSizeF>
+#include <QSpinBox>
 #include <QTemporaryDir>
 #include <QToolBar>
 #include <QtTest>
@@ -21,6 +23,26 @@ QString fixtureWorkerPath()
 {
     return QDir(QCoreApplication::applicationDirPath())
         .filePath(QStringLiteral("worker-test-fixture"));
+}
+
+QColor viewportCenterColor(PageView *view)
+{
+    const QPixmap pixmap = view->viewport()->grab();
+    const QImage image = pixmap.toImage();
+    if (image.isNull() || image.width() < 2 || image.height() < 2) {
+        return {};
+    }
+    return image.pixelColor(image.width() / 2, image.height() / 2);
+}
+
+bool waitForPageTiles(PageView *view)
+{
+    return QTest::qWaitFor(
+        [view]() {
+            return view->hasDocument() && !view->isRendering()
+                && view->cachedTileCount() > 0;
+        },
+        5000);
 }
 
 } // namespace
@@ -38,6 +60,8 @@ private slots:
     void replacesOpenDocument();
     void reportsDocumentErrors();
     void reportsRenderErrors();
+    void navigatesPagesAndUpdatesStatus();
+    void zoomsAndFitsPages();
 };
 
 void MainWindowTest::cleanup()
@@ -65,6 +89,14 @@ void MainWindowTest::startsWithAnEmptyState()
     auto *status = window.findChild<QLabel *>(QStringLiteral("documentStatusLabel"));
     QVERIFY(status != nullptr);
     QCOMPARE(status->text(), QStringLiteral("No document open"));
+
+    auto *pageStatus = window.findChild<QLabel *>(QStringLiteral("pageStatusLabel"));
+    QVERIFY(pageStatus != nullptr);
+    QCOMPARE(pageStatus->text(), QStringLiteral("Page - / -"));
+
+    auto *zoomStatus = window.findChild<QLabel *>(QStringLiteral("zoomStatusLabel"));
+    QVERIFY(zoomStatus != nullptr);
+    QCOMPARE(zoomStatus->text(), QStringLiteral("Zoom: -"));
 }
 
 void MainWindowTest::documentActionsStartInExpectedState()
@@ -82,8 +114,10 @@ void MainWindowTest::documentActionsStartInExpectedState()
     const QStringList disabledActionNames = {
         QStringLiteral("actionPreviousPage"),
         QStringLiteral("actionNextPage"),
+        QStringLiteral("actionGoToPage"),
         QStringLiteral("actionZoomIn"),
         QStringLiteral("actionZoomOut"),
+        QStringLiteral("actionResetZoom"),
         QStringLiteral("actionFitPage"),
         QStringLiteral("actionFitWidth"),
     };
@@ -92,7 +126,27 @@ void MainWindowTest::documentActionsStartInExpectedState()
         auto *action = window.findChild<QAction *>(name);
         QVERIFY2(action != nullptr, qPrintable(name));
         QVERIFY2(!action->isEnabled(), qPrintable(name));
+        QVERIFY2(!action->shortcuts().isEmpty(), qPrintable(name));
     }
+
+    auto *previous = window.findChild<QAction *>(QStringLiteral("actionPreviousPage"));
+    auto *next = window.findChild<QAction *>(QStringLiteral("actionNextPage"));
+    QCOMPARE(previous->shortcut(), QKeySequence(Qt::Key_PageUp));
+    QCOMPARE(next->shortcut(), QKeySequence(Qt::Key_PageDown));
+    auto *goTo = window.findChild<QAction *>(QStringLiteral("actionGoToPage"));
+    QCOMPARE(goTo->shortcut(), QKeySequence(Qt::CTRL | Qt::Key_G));
+    auto *resetZoom = window.findChild<QAction *>(QStringLiteral("actionResetZoom"));
+    QCOMPARE(resetZoom->shortcut(), QKeySequence(Qt::CTRL | Qt::Key_2));
+    auto *fitPage = window.findChild<QAction *>(QStringLiteral("actionFitPage"));
+    QCOMPARE(fitPage->shortcut(), QKeySequence(Qt::CTRL | Qt::Key_0));
+    auto *fitWidth = window.findChild<QAction *>(QStringLiteral("actionFitWidth"));
+    QCOMPARE(fitWidth->shortcut(), QKeySequence(Qt::CTRL | Qt::Key_1));
+
+    auto *spinBox = window.findChild<QSpinBox *>(QStringLiteral("pageNumberSpinBox"));
+    QVERIFY(spinBox != nullptr);
+    QVERIFY(!spinBox->isEnabled());
+    QCOMPARE(spinBox->minimum(), 1);
+    QCOMPARE(spinBox->maximum(), 1);
 
     auto *quitAction = window.findChild<QAction *>(QStringLiteral("actionQuit"));
     QVERIFY(quitAction != nullptr);
@@ -119,8 +173,29 @@ void MainWindowTest::hasMenusAndToolbar()
     QVERIFY(!toolBar->isMovable());
 
     auto *openAction = window.findChild<QAction *>(QStringLiteral("actionOpen"));
+    auto *previousAction = window.findChild<QAction *>(QStringLiteral("actionPreviousPage"));
+    auto *nextAction = window.findChild<QAction *>(QStringLiteral("actionNextPage"));
+    auto *resetZoomAction = window.findChild<QAction *>(QStringLiteral("actionResetZoom"));
+    auto *fitWidthAction = window.findChild<QAction *>(QStringLiteral("actionFitWidth"));
+    auto *fitPageAction = window.findChild<QAction *>(QStringLiteral("actionFitPage"));
     QVERIFY(openAction != nullptr);
+    QVERIFY(previousAction != nullptr);
+    QVERIFY(nextAction != nullptr);
+    QVERIFY(resetZoomAction != nullptr);
+    QVERIFY(fitWidthAction != nullptr);
+    QVERIFY(fitPageAction != nullptr);
     QVERIFY(toolBar->actions().contains(openAction));
+    QVERIFY(toolBar->actions().contains(previousAction));
+    QVERIFY(toolBar->actions().contains(nextAction));
+    QVERIFY(toolBar->actions().contains(resetZoomAction));
+    QVERIFY(toolBar->actions().contains(fitWidthAction));
+    QVERIFY(toolBar->actions().contains(fitPageAction));
+    QVERIFY(viewMenu->actions().contains(previousAction));
+    QVERIFY(viewMenu->actions().contains(nextAction));
+    QVERIFY(viewMenu->actions().contains(resetZoomAction));
+
+    auto *spinBox = toolBar->findChild<QSpinBox *>(QStringLiteral("pageNumberSpinBox"));
+    QVERIFY(spinBox != nullptr);
 }
 
 void MainWindowTest::opensDisplaysClosesAndReopensDocument()
@@ -128,11 +203,14 @@ void MainWindowTest::opensDisplaysClosesAndReopensDocument()
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
 
+    const QSizeF firstSize(200.0, 100.0);
     const QString path = directory.filePath(QStringLiteral("sample report.pdf"));
     QVERIFY(offlinepdf::test::writePdfFixture(
         path,
-        offlinepdf::test::makePdfWithPages(
-            QList<QSizeF>{QSizeF(200.0, 100.0), QSizeF(300.0, 150.0)})));
+        offlinepdf::test::makePdfWithPageContents(
+            QList<QSizeF>{firstSize, QSizeF(300.0, 150.0)},
+            QList<QByteArray>{offlinepdf::test::solidPageContent(firstSize, 220, 30, 30),
+                              QByteArray()})));
 
     MainWindow window;
     window.show();
@@ -140,7 +218,7 @@ void MainWindowTest::opensDisplaysClosesAndReopensDocument()
     auto *emptyState = window.findChild<QWidget *>(QStringLiteral("emptyState"));
     auto *documentInfo = window.findChild<QWidget *>(QStringLiteral("documentInfo"));
     auto *pageDisplayArea = window.findChild<QWidget *>(QStringLiteral("pageDisplayArea"));
-    auto *pageImageLabel = window.findChild<QLabel *>(QStringLiteral("pageImageLabel"));
+    auto *pageView = window.findChild<PageView *>(QStringLiteral("pageView"));
     auto *nameLabel = window.findChild<QLabel *>(QStringLiteral("documentNameLabel"));
     auto *metadataLabel = window.findChild<QLabel *>(QStringLiteral("documentMetadataLabel"));
     auto *statusLabel = window.findChild<QLabel *>(QStringLiteral("documentStatusLabel"));
@@ -150,7 +228,7 @@ void MainWindowTest::opensDisplaysClosesAndReopensDocument()
     QVERIFY(emptyState != nullptr);
     QVERIFY(documentInfo != nullptr);
     QVERIFY(pageDisplayArea != nullptr);
-    QVERIFY(pageImageLabel != nullptr);
+    QVERIFY(pageView != nullptr);
     QVERIFY(nameLabel != nullptr);
     QVERIFY(metadataLabel != nullptr);
     QVERIFY(statusLabel != nullptr);
@@ -161,13 +239,17 @@ void MainWindowTest::opensDisplaysClosesAndReopensDocument()
 
     window.openDocument(path);
     QTRY_VERIFY_WITH_TIMEOUT(documentInfo->isVisible(), 5000);
-    QTRY_VERIFY_WITH_TIMEOUT(!pageImageLabel->pixmap().isNull(), 5000);
+    QVERIFY(waitForPageTiles(pageView));
     QVERIFY(pageDisplayArea->isVisible());
-    QVERIFY(pageImageLabel->isVisible());
-    const QSize renderedSize = pageImageLabel->pixmap().size();
+    QVERIFY(pageView->isVisible());
+    const QSize renderedSize = pageView->pagePixelSize();
     QVERIFY(renderedSize.width() > 0);
     QVERIFY(renderedSize.height() > 0);
     QVERIFY(qAbs(double(renderedSize.width()) / renderedSize.height() - 2.0) < 0.05);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        viewportCenterColor(pageView).red() > 180
+            && viewportCenterColor(pageView).green() < 80,
+        3000);
     QVERIFY(!emptyState->isVisible());
     QVERIFY(!errorLabel->isVisible());
     QCOMPARE(nameLabel->text(), QStringLiteral("sample report.pdf"));
@@ -184,8 +266,9 @@ void MainWindowTest::opensDisplaysClosesAndReopensDocument()
     QTRY_VERIFY_WITH_TIMEOUT(emptyState->isVisible(), 5000);
     QVERIFY(!documentInfo->isVisible());
     QVERIFY(!pageDisplayArea->isVisible());
-    QVERIFY(!pageImageLabel->isVisible());
-    QVERIFY(pageImageLabel->pixmap().isNull());
+    QVERIFY(!pageView->isVisible());
+    QVERIFY(!pageView->hasDocument());
+    QCOMPARE(pageView->cachedTileCount(), qsizetype(0));
     QCOMPARE(window.windowTitle(), QStringLiteral("PDForge"));
     QCOMPARE(statusLabel->text(), QStringLiteral("No document open"));
     QVERIFY(!closeAction->isEnabled());
@@ -193,7 +276,7 @@ void MainWindowTest::opensDisplaysClosesAndReopensDocument()
 
     window.openDocument(path);
     QTRY_VERIFY_WITH_TIMEOUT(documentInfo->isVisible(), 5000);
-    QTRY_VERIFY_WITH_TIMEOUT(!pageImageLabel->pixmap().isNull(), 5000);
+    QVERIFY(waitForPageTiles(pageView));
     QCOMPARE(nameLabel->text(), QStringLiteral("sample report.pdf"));
     QVERIFY(closeAction->isEnabled());
 
@@ -229,14 +312,14 @@ void MainWindowTest::replacesOpenDocument()
 
     auto *emptyState = window.findChild<QWidget *>(QStringLiteral("emptyState"));
     auto *documentInfo = window.findChild<QWidget *>(QStringLiteral("documentInfo"));
-    auto *pageImageLabel = window.findChild<QLabel *>(QStringLiteral("pageImageLabel"));
+    auto *pageView = window.findChild<PageView *>(QStringLiteral("pageView"));
     auto *nameLabel = window.findChild<QLabel *>(QStringLiteral("documentNameLabel"));
     auto *metadataLabel = window.findChild<QLabel *>(QStringLiteral("documentMetadataLabel"));
     auto *statusLabel = window.findChild<QLabel *>(QStringLiteral("documentStatusLabel"));
     auto *closeAction = window.findChild<QAction *>(QStringLiteral("actionClose"));
     QVERIFY(emptyState != nullptr);
     QVERIFY(documentInfo != nullptr);
-    QVERIFY(pageImageLabel != nullptr);
+    QVERIFY(pageView != nullptr);
     QVERIFY(nameLabel != nullptr);
     QVERIFY(metadataLabel != nullptr);
     QVERIFY(statusLabel != nullptr);
@@ -244,32 +327,34 @@ void MainWindowTest::replacesOpenDocument()
 
     window.openDocument(firstPath);
     QTRY_VERIFY_WITH_TIMEOUT(documentInfo->isVisible(), 5000);
-    QTRY_VERIFY_WITH_TIMEOUT(!pageImageLabel->pixmap().isNull(), 5000);
+    QVERIFY(waitForPageTiles(pageView));
     QCOMPARE(nameLabel->text(), QStringLiteral("first.pdf"));
     QCOMPARE(statusLabel->text(), QStringLiteral("1 page"));
     QVERIFY(metadataLabel->text().contains(QStringLiteral("100 x 100 pt")));
     {
-        const QImage image = pageImageLabel->pixmap().toImage();
-        const QColor color = image.pixelColor(image.width() / 2, image.height() / 2);
-        QVERIFY(color.red() > 200);
-        QVERIFY(color.blue() < 50);
-        QVERIFY(qAbs(image.width() - image.height()) <= 1);
+        const QSize size = pageView->pagePixelSize();
+        QVERIFY(qAbs(double(size.width()) / size.height() - 1.0) < 0.05);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            viewportCenterColor(pageView).red() > 200
+                && viewportCenterColor(pageView).blue() < 50,
+            3000);
     }
 
     window.openDocument(secondPath);
     QTRY_COMPARE_WITH_TIMEOUT(nameLabel->text(), QStringLiteral("second.pdf"), 5000);
-    QTRY_VERIFY_WITH_TIMEOUT(!pageImageLabel->pixmap().isNull(), 5000);
+    QVERIFY(waitForPageTiles(pageView));
     QCOMPARE(statusLabel->text(), QStringLiteral("3 pages"));
     QVERIFY(metadataLabel->text().contains(QStringLiteral("400 x 500 pt")));
     QVERIFY(documentInfo->isVisible());
     QVERIFY(closeAction->isEnabled());
     {
-        const QImage image = pageImageLabel->pixmap().toImage();
-        const QColor color = image.pixelColor(image.width() / 2, image.height() / 2);
-        QVERIFY(color.blue() > 200);
-        QVERIFY(color.red() < 50);
-        QVERIFY(image.height() > image.width());
-        QVERIFY(qAbs(double(image.height()) / image.width() - 1.25) < 0.05);
+        const QSize size = pageView->pagePixelSize();
+        QVERIFY(size.height() > size.width());
+        QVERIFY(qAbs(double(size.height()) / size.width() - 1.25) < 0.05);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            viewportCenterColor(pageView).blue() > 200
+                && viewportCenterColor(pageView).red() < 50,
+            3000);
     }
 
     window.closeDocument();
@@ -305,13 +390,13 @@ void MainWindowTest::reportsDocumentErrors()
 
     auto *emptyState = window.findChild<QWidget *>(QStringLiteral("emptyState"));
     auto *documentInfo = window.findChild<QWidget *>(QStringLiteral("documentInfo"));
-    auto *pageImageLabel = window.findChild<QLabel *>(QStringLiteral("pageImageLabel"));
+    auto *pageView = window.findChild<PageView *>(QStringLiteral("pageView"));
     auto *errorLabel = window.findChild<QLabel *>(QStringLiteral("documentErrorLabel"));
     auto *statusLabel = window.findChild<QLabel *>(QStringLiteral("documentStatusLabel"));
     auto *openAction = window.findChild<QAction *>(QStringLiteral("actionOpen"));
     QVERIFY(emptyState != nullptr);
     QVERIFY(documentInfo != nullptr);
-    QVERIFY(pageImageLabel != nullptr);
+    QVERIFY(pageView != nullptr);
     QVERIFY(errorLabel != nullptr);
     QVERIFY(statusLabel != nullptr);
     QVERIFY(openAction != nullptr);
@@ -349,7 +434,7 @@ void MainWindowTest::reportsDocumentErrors()
 
     window.openDocument(validPath);
     QTRY_VERIFY_WITH_TIMEOUT(documentInfo->isVisible(), 5000);
-    QTRY_VERIFY_WITH_TIMEOUT(!pageImageLabel->pixmap().isNull(), 5000);
+    QVERIFY(waitForPageTiles(pageView));
     QVERIFY(!errorLabel->isVisible());
     QCOMPARE(statusLabel->text(), QStringLiteral("1 page"));
 
@@ -372,13 +457,15 @@ void MainWindowTest::reportsRenderErrors()
 
     auto *emptyState = window.findChild<QWidget *>(QStringLiteral("emptyState"));
     auto *documentInfo = window.findChild<QWidget *>(QStringLiteral("documentInfo"));
-    auto *pageImageLabel = window.findChild<QLabel *>(QStringLiteral("pageImageLabel"));
+    auto *pageView = window.findChild<PageView *>(QStringLiteral("pageView"));
+    auto *renderStatus = window.findChild<QLabel *>(QStringLiteral("renderStatusLabel"));
     auto *errorLabel = window.findChild<QLabel *>(QStringLiteral("documentErrorLabel"));
     auto *closeAction = window.findChild<QAction *>(QStringLiteral("actionClose"));
     auto *openAction = window.findChild<QAction *>(QStringLiteral("actionOpen"));
     QVERIFY(emptyState != nullptr);
     QVERIFY(documentInfo != nullptr);
-    QVERIFY(pageImageLabel != nullptr);
+    QVERIFY(pageView != nullptr);
+    QVERIFY(renderStatus != nullptr);
     QVERIFY(errorLabel != nullptr);
     QVERIFY(closeAction != nullptr);
     QVERIFY(openAction != nullptr);
@@ -386,19 +473,205 @@ void MainWindowTest::reportsRenderErrors()
     window.openDocument(validPath);
     QTRY_VERIFY_WITH_TIMEOUT(documentInfo->isVisible(), 5000);
     QTRY_VERIFY_WITH_TIMEOUT(errorLabel->isVisible(), 5000);
-    QVERIFY(errorLabel->text().contains(QStringLiteral("Could not render page 1")));
+    QVERIFY2(errorLabel->text().contains(QStringLiteral("Could not render page 1")),
+             qPrintable(errorLabel->text()));
     QVERIFY(errorLabel->text().contains(QStringLiteral("could not be rendered")));
+    QVERIFY(renderStatus->isVisible());
+    QVERIFY(renderStatus->text().contains(QStringLiteral("Page 1 could not be rendered")));
     QVERIFY(documentInfo->isVisible());
     QVERIFY(!emptyState->isVisible());
-    QVERIFY(!pageImageLabel->isVisible());
-    QVERIFY(pageImageLabel->pixmap().isNull());
+    QCOMPARE(pageView->cachedTileCount(), qsizetype(0));
     QVERIFY(closeAction->isEnabled());
     QVERIFY(openAction->isEnabled());
 
     window.closeDocument();
     QTRY_VERIFY_WITH_TIMEOUT(emptyState->isVisible(), 5000);
     QVERIFY(!errorLabel->isVisible());
+    QVERIFY(!renderStatus->isVisible());
     QVERIFY(!documentInfo->isVisible());
+}
+
+void MainWindowTest::navigatesPagesAndUpdatesStatus()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+
+    const QSizeF firstSize(200.0, 100.0);
+    const QSizeF secondSize(200.0, 100.0);
+    const QSizeF thirdSize(100.0, 200.0);
+    const QString path = directory.filePath(QStringLiteral("three pages.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(
+        path,
+        offlinepdf::test::makePdfWithPageContents(
+            QList<QSizeF>{firstSize, secondSize, thirdSize},
+            QList<QByteArray>{offlinepdf::test::solidPageContent(firstSize, 220, 20, 20),
+                              offlinepdf::test::solidPageContent(secondSize, 20, 220, 20),
+                              offlinepdf::test::solidPageContent(thirdSize, 20, 20, 220)})));
+
+    MainWindow window;
+    window.show();
+
+    auto *pageView = window.findChild<PageView *>(QStringLiteral("pageView"));
+    auto *spinBox = window.findChild<QSpinBox *>(QStringLiteral("pageNumberSpinBox"));
+    auto *pageStatus = window.findChild<QLabel *>(QStringLiteral("pageStatusLabel"));
+    auto *zoomStatus = window.findChild<QLabel *>(QStringLiteral("zoomStatusLabel"));
+    auto *previousAction = window.findChild<QAction *>(QStringLiteral("actionPreviousPage"));
+    auto *nextAction = window.findChild<QAction *>(QStringLiteral("actionNextPage"));
+    auto *goToAction = window.findChild<QAction *>(QStringLiteral("actionGoToPage"));
+    QVERIFY(pageView != nullptr);
+    QVERIFY(spinBox != nullptr);
+    QVERIFY(pageStatus != nullptr);
+    QVERIFY(zoomStatus != nullptr);
+    QVERIFY(previousAction != nullptr);
+    QVERIFY(nextAction != nullptr);
+    QVERIFY(goToAction != nullptr);
+
+    window.openDocument(path);
+    QTRY_VERIFY_WITH_TIMEOUT(pageView->hasDocument(), 5000);
+    QVERIFY(waitForPageTiles(pageView));
+    QCOMPARE(pageView->currentPage(), 0);
+    QCOMPARE(pageView->pageCount(), 3);
+    QVERIFY(spinBox->isEnabled());
+    QCOMPARE(spinBox->minimum(), 1);
+    QCOMPARE(spinBox->maximum(), 3);
+    QCOMPARE(spinBox->value(), 1);
+    QCOMPARE(pageStatus->text(), QStringLiteral("Page 1 / 3"));
+    QVERIFY(zoomStatus->text().startsWith(QStringLiteral("Zoom: ")));
+    QVERIFY(!previousAction->isEnabled());
+    QVERIFY(nextAction->isEnabled());
+    QVERIFY(goToAction->isEnabled());
+
+    nextAction->trigger();
+    QTRY_COMPARE_WITH_TIMEOUT(pageView->currentPage(), 1, 2000);
+    QTRY_COMPARE_WITH_TIMEOUT(spinBox->value(), 2, 2000);
+    QCOMPARE(pageStatus->text(), QStringLiteral("Page 2 / 3"));
+    QVERIFY(previousAction->isEnabled());
+    QVERIFY(nextAction->isEnabled());
+    const auto greenCenter = [pageView]() {
+        const QColor color = viewportCenterColor(pageView);
+        return color.green() > 180 && color.red() < 80;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(greenCenter(), 4000);
+
+    spinBox->setValue(3);
+    QTRY_COMPARE_WITH_TIMEOUT(pageView->currentPage(), 2, 2000);
+    QCOMPARE(pageStatus->text(), QStringLiteral("Page 3 / 3"));
+    QVERIFY(previousAction->isEnabled());
+    QVERIFY(!nextAction->isEnabled());
+    const auto blueCenter = [pageView]() {
+        const QColor color = viewportCenterColor(pageView);
+        return color.blue() > 180 && color.red() < 80;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(blueCenter(), 4000);
+
+    previousAction->trigger();
+    QTRY_COMPARE_WITH_TIMEOUT(pageView->currentPage(), 1, 2000);
+    QTRY_COMPARE_WITH_TIMEOUT(spinBox->value(), 2, 2000);
+    QCOMPARE(pageStatus->text(), QStringLiteral("Page 2 / 3"));
+
+    pageView->setFocus();
+    QTest::keyClick(pageView, Qt::Key_PageUp);
+    QTRY_COMPARE_WITH_TIMEOUT(pageView->currentPage(), 0, 2000);
+    QTRY_COMPARE_WITH_TIMEOUT(spinBox->value(), 1, 2000);
+    QCOMPARE(pageStatus->text(), QStringLiteral("Page 1 / 3"));
+
+    pageView->setFocus();
+    QTest::keyClick(pageView, Qt::Key_PageDown);
+    QTRY_COMPARE_WITH_TIMEOUT(pageView->currentPage(), 1, 2000);
+    QCOMPARE(pageStatus->text(), QStringLiteral("Page 2 / 3"));
+
+    goToAction->trigger();
+    QCoreApplication::processEvents();
+}
+
+void MainWindowTest::zoomsAndFitsPages()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+
+    const QSizeF pageSize(250.0, 500.0);
+    const QString path = directory.filePath(QStringLiteral("zoom.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(
+        path,
+        offlinepdf::test::makePdfWithPageContents(
+            QList<QSizeF>{pageSize},
+            QList<QByteArray>{offlinepdf::test::solidPageContent(pageSize, 40, 40, 200)})));
+
+    MainWindow window;
+    window.show();
+
+    auto *pageView = window.findChild<PageView *>(QStringLiteral("pageView"));
+    auto *zoomStatus = window.findChild<QLabel *>(QStringLiteral("zoomStatusLabel"));
+    auto *zoomInAction = window.findChild<QAction *>(QStringLiteral("actionZoomIn"));
+    auto *zoomOutAction = window.findChild<QAction *>(QStringLiteral("actionZoomOut"));
+    auto *resetZoomAction = window.findChild<QAction *>(QStringLiteral("actionResetZoom"));
+    auto *fitWidthAction = window.findChild<QAction *>(QStringLiteral("actionFitWidth"));
+    auto *fitPageAction = window.findChild<QAction *>(QStringLiteral("actionFitPage"));
+    QVERIFY(pageView != nullptr);
+    QVERIFY(zoomStatus != nullptr);
+    QVERIFY(zoomInAction != nullptr);
+    QVERIFY(zoomOutAction != nullptr);
+    QVERIFY(resetZoomAction != nullptr);
+    QVERIFY(fitWidthAction != nullptr);
+    QVERIFY(fitPageAction != nullptr);
+
+    window.openDocument(path);
+    QTRY_VERIFY_WITH_TIMEOUT(pageView->hasDocument(), 5000);
+    QVERIFY(waitForPageTiles(pageView));
+
+    QCOMPARE(pageView->zoomMode(), PageView::ZoomMode::FitPage);
+    const int fitPageZoom = pageView->zoomPercent();
+    QCOMPARE(zoomStatus->text(), QStringLiteral("Zoom: %1%").arg(fitPageZoom));
+    QVERIFY(resetZoomAction->isEnabled());
+    QVERIFY(fitWidthAction->isEnabled());
+    QVERIFY(fitPageAction->isEnabled());
+
+    fitWidthAction->trigger();
+    QTRY_COMPARE_WITH_TIMEOUT(pageView->zoomMode(), PageView::ZoomMode::FitWidth, 2000);
+    const int fitWidthZoom = pageView->zoomPercent();
+    QVERIFY2(fitWidthZoom > fitPageZoom,
+             qPrintable(QStringLiteral("%1 vs %2").arg(fitWidthZoom).arg(fitPageZoom)));
+    QCOMPARE(zoomStatus->text(), QStringLiteral("Zoom: %1%").arg(fitWidthZoom));
+
+    resetZoomAction->trigger();
+    QCOMPARE(pageView->zoomMode(), PageView::ZoomMode::Custom);
+    QCOMPARE(pageView->zoomPercent(), 100);
+    QCOMPARE(zoomStatus->text(), QStringLiteral("Zoom: 100%"));
+    QVERIFY(zoomInAction->isEnabled());
+    QVERIFY(zoomOutAction->isEnabled());
+
+    zoomInAction->trigger();
+    QVERIFY(pageView->zoomPercent() > 100);
+    QCOMPARE(zoomStatus->text(),
+             QStringLiteral("Zoom: %1%").arg(pageView->zoomPercent()));
+
+    const int zoomedIn = pageView->zoomPercent();
+    zoomOutAction->trigger();
+    QVERIFY(pageView->zoomPercent() < zoomedIn);
+    QCOMPARE(zoomStatus->text(),
+             QStringLiteral("Zoom: %1%").arg(pageView->zoomPercent()));
+
+    resetZoomAction->trigger();
+    QCOMPARE(pageView->zoomPercent(), 100);
+    zoomOutAction->trigger();
+    QCOMPARE(pageView->zoomPercent(), 75);
+    QCOMPARE(zoomStatus->text(), QStringLiteral("Zoom: 75%"));
+    zoomInAction->trigger();
+    QCOMPARE(pageView->zoomPercent(), 100);
+
+    fitPageAction->trigger();
+    QTRY_COMPARE_WITH_TIMEOUT(pageView->zoomMode(), PageView::ZoomMode::FitPage, 2000);
+    QCOMPARE(pageView->zoomPercent(), fitPageZoom);
+    QCOMPARE(zoomStatus->text(), QStringLiteral("Zoom: %1%").arg(fitPageZoom));
+
+    window.closeDocument();
+    QTRY_COMPARE_WITH_TIMEOUT(zoomStatus->text(), QStringLiteral("Zoom: -"), 5000);
+    QVERIFY(!pageView->hasDocument());
+    QVERIFY(!zoomInAction->isEnabled());
+    QVERIFY(!zoomOutAction->isEnabled());
+    QVERIFY(!resetZoomAction->isEnabled());
+    QVERIFY(!fitWidthAction->isEnabled());
+    QVERIFY(!fitPageAction->isEnabled());
 }
 
 QTEST_MAIN(MainWindowTest)

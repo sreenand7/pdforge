@@ -52,6 +52,8 @@ Parsing and rendering run in a worker executable, never in the UI process. The w
 
 Render asynchronously with request identifiers and document/view generations. Prioritize visible content, coalesce duplicate work, discard stale results, and cache decoded images within a byte limit. Use tiles for large render targets. Requests have hard pixel and message limits, and workers that exceed time limits are terminated.
 
+Implementation uses a fixed 512-pixel tile grid, one in-flight tile request per view, a bounded adjacent prefetch queue, and a 64 MiB byte-bounded LRU decoded-image cache. The worker client applies a 15-second operational request timeout and kills the worker on expiry; protocol message types remain additive and backward-compatible within version 1.
+
 ## ADR-009: Offline-first runtime
 
 **Status:** Accepted

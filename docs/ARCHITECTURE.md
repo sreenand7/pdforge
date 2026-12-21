@@ -9,7 +9,7 @@ The application has two processes:
 
 PDFium headers and types are confined to `src/worker`. The interface communicates through a versioned message protocol with request identifiers, bounded payloads, and explicit error results. The worker runs as an untrusted-input component: crashes, hangs, and malformed responses must not take down the UI process.
 
-One worker process serves at most one open document at a time. `OpenDocument` loads a local file and returns `DocumentMetadata` containing only the page count and page dimensions; a second open request is rejected until the current document closes. `RenderPage` renders a page of the open document and returns `RenderedPage`. `CloseDocument` releases the PDFium document handle and returns `DocumentClosed`, after which the same worker can open another document. `Shutdown` releases any open document and exits. A failed worker is reported and discarded; a new worker is started for the next operation. Process isolation contains parser crashes, but it is not a complete operating-system sandbox. Any future sandboxing is added around the worker, not by moving PDF parsing back into the UI process.
+One worker process serves at most one open document at a time. `OpenDocument` loads a local file and returns `DocumentMetadata` containing only the page count and page dimensions; a second open request is rejected until the current document closes. `RenderPage` renders a page of the open document and returns `RenderedPage`; `RenderTile` renders one bounded region of a page at a full-page pixel target and returns `RenderedTile`. `CloseDocument` releases the PDFium document handle and returns `DocumentClosed`, after which the same worker can open another document. `Shutdown` releases any open document and exits. A failed worker is reported and discarded; a new worker is started for the next operation. The client enforces a 15-second operational request timeout and terminates a worker that stops responding. Process isolation contains parser crashes, but it is not a complete operating-system sandbox. Any future sandboxing is added around the worker, not by moving PDF parsing back into the UI process.
 
 There is no engine factory. The worker directly uses the PDFium adapter. Another engine is introduced only if a concrete requirement cannot be met.
 
@@ -31,24 +31,24 @@ Create modules when they have code and tests. Application state and rendering po
 
 The UI requests page geometry and rendered regions from the worker. Rendering is asynchronous. The UI never waits on the GUI thread for PDF parsing or rasterization.
 
-First-page display is implemented as a single bounded `RenderPage` request after `DocumentMetadata` arrives:
+The UI displays pages asynchronously from tiled worker requests. `RenderPage` remains available for whole-page rendering tests and uses a bounded single-image response:
 
 - The request payload is JSON: `{"pageIndex": 0, "maxWidth": W, "maxHeight": H}`. `pageIndex` is zero-based.
 - The worker loads the page with PDFium, scales it to fit within `maxWidth` and `maxHeight` while preserving its aspect ratio, fills a white background, and renders into an alpha BGRA bitmap with `FPDFBitmap_Create` and `FPDF_RenderPageBitmap`.
 - The response payload is binary: a 24-byte header followed by pixels. The header starts with `IMG1`, identifies pixel format `1` (BGRA8888, bytes B, G, R, A, independent alpha) with reserved bytes, and stores big-endian `pageIndex`, `width`, `height`, and `stride`. Rows are top-to-bottom and each pixel is four bytes. The frame header, request identifier, version, and 64 MiB frame limit are unchanged.
 - Render limits are 4096 pixels per dimension, 8,388,608 total pixels, and 33,554,432 pixel bytes (32 MiB). The 24-byte image header keeps the largest response under 32 MiB plus 24 bytes, within the existing 64 MiB frame cap; frame limits were not raised. The worker validates requested dimensions and pixel counts before allocating a bitmap, and the protocol validates image headers, strides, and buffer sizes before transmitting or decoding pixels.
 - Render errors use typed protocol errors: `no_document_open`, `invalid_page`, `invalid_payload`, `resource_limit`, and `render_failed`.
-- The UI wraps the decoded byte buffer in a QImage without copying the pixels and applies the display scale to preserve high-DPI sizing. The worker writes the frame header and image payload separately to avoid assembling a second copy for transmission.
-- Closing or replacing a document clears the displayed page and discards pending render results by request identifier. A render response that arrives during shutdown is ignored.
+- The UI wraps the decoded byte buffer in a QImage without copying the pixels. Closing or replacing a document clears displayed output and discards pending results by request identifier. A render response that arrives during shutdown is ignored.
 
-Tile rendering, prefetching, request coalescing, and a bounded cache are not implemented yet:
+Interactive display uses `RenderTile` and `RenderedTile`, protocol message types 14 and 15:
 
-- Visible content will be requested first, followed by nearby prefetch regions.
-- The view will divide large pages into tiles. Tile size and total cached pixels will have hard limits.
-- Repeated requests will be coalesced. Requests will carry document and view generations, and results from an older generation will be discarded.
-- The UI will own a byte-bounded cache of decoded images. It will not keep a disk cache of rendered pages.
-- Rotation and scale will be part of the cache key. Closing a document will release its cache.
-- A native render call may not be interruptible. A worker that exceeds its deadline can be terminated and restarted without blocking the UI.
+- The request payload is JSON with zero-based `pageIndex`, full-page target dimensions `pageWidth` and `pageHeight`, and tile rectangle `x`, `y`, `width`, and `height`. The full-page dimensions define one coordinate canvas for all tiles of a page view; the tile must lie inside it. Tile canvases are limited to 16,384 pixels per dimension and 67,108,864 total pixels. Individual tiles also obey the whole-page render limits.
+- The worker renders the tile into a bitmap exactly `width x height` pixels with a white background by calling `FPDF_RenderPageBitmap` with negative tile offsets over the full-page target size.
+- The response payload has a 40-byte header followed by pixels: magic `TIL1`, pixel format byte `1` (BGRA8888), three zero reserved bytes, then big-endian 32-bit `pageIndex`, `x`, `y`, `width`, `height`, `stride`, `pageWidth`, and `pageHeight`.
+- `PageView` divides the page pixel area into fixed 512-pixel tiles on a scrollable viewport. It keeps at most one tile request in flight, prioritizes visible tiles center-out, then a bounded set of adjacent prefetch tiles. Repeated view updates cannot queue duplicate requests for an in-flight tile.
+- `TileCache` is an in-memory LRU cache bounded to 64 MiB of decoded QImage bytes. Keys include document generation, page index, rotation, full-page pixel dimensions, and tile rectangle. Touching a tile refreshes it; inserting past the limit evicts oldest entries. Closing or replacing a document clears the cache.
+- Page, zoom, document, and viewport-generation changes discard in-flight request mappings, so late responses are ignored after validation against the current view. Ambiguous or stale responses never enter the cache.
+- If the worker does not answer an operational request within 15 seconds, the client reports an error, terminates the worker, and emits `stopped`; the next open operation starts a fresh worker. A native render call may not be interruptible, so termination is the cancellation mechanism.
 
 Text extraction, search, and annotation work use the same request model when they are implemented. Expensive jobs return progress and can be cancelled between bounded units of work.
 

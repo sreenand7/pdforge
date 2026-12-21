@@ -243,6 +243,100 @@ bool PdfiumDocument::renderPage(int pageIndex, int maxWidth, int maxHeight, QByt
     return true;
 }
 
+bool PdfiumDocument::renderTile(int pageIndex, int pageWidth, int pageHeight, int x, int y,
+                                int width, int height, QByteArray *payload, QString *errorCode,
+                                QString *errorMessage)
+{
+    if (document_ == nullptr) {
+        return fail(errorCode, errorMessage, QStringLiteral("no_document_open"),
+                    QStringLiteral("No document is open."));
+    }
+    if (pageIndex < 0 || pageIndex >= pageCount_) {
+        return fail(errorCode, errorMessage, QStringLiteral("invalid_page"),
+                    QStringLiteral("Page index %1 is out of range for this document.")
+                        .arg(pageIndex));
+    }
+    if (pageWidth <= 0 || pageHeight <= 0 || x < 0 || y < 0 || width <= 0 || height <= 0
+        || x > pageWidth - width || y > pageHeight - height) {
+        return fail(errorCode, errorMessage, QStringLiteral("invalid_payload"),
+                    QStringLiteral("Tile geometry is invalid."));
+    }
+    if (pageWidth > offlinepdf::protocol::kMaxTileCanvasDimension
+        || pageHeight > offlinepdf::protocol::kMaxTileCanvasDimension
+        || static_cast<qint64>(pageWidth) * pageHeight
+            > offlinepdf::protocol::kMaxTileCanvasPixels) {
+        return fail(errorCode, errorMessage, QStringLiteral("resource_limit"),
+                    QStringLiteral("Requested tile canvas exceeds the allowed limits."));
+    }
+    if (width > offlinepdf::protocol::kMaxRenderDimension
+        || height > offlinepdf::protocol::kMaxRenderDimension
+        || static_cast<qint64>(width) * height > offlinepdf::protocol::kMaxRenderPixels) {
+        return fail(errorCode, errorMessage, QStringLiteral("resource_limit"),
+                    QStringLiteral("Requested tile exceeds the render limits."));
+    }
+
+    FPDF_PAGE page = FPDF_LoadPage(document_, pageIndex);
+    if (page == nullptr) {
+        return fail(errorCode, errorMessage, QStringLiteral("render_failed"),
+                    QStringLiteral("Page %1 could not be loaded for rendering.")
+                        .arg(pageIndex + 1));
+    }
+    const auto closePage = qScopeGuard([page]() { FPDF_ClosePage(page); });
+
+    const double sourceWidth = FPDF_GetPageWidthF(page);
+    const double sourceHeight = FPDF_GetPageHeightF(page);
+    if (!std::isfinite(sourceWidth) || !std::isfinite(sourceHeight) || sourceWidth <= 0.0
+        || sourceHeight <= 0.0) {
+        return fail(errorCode, errorMessage, QStringLiteral("render_failed"),
+                    QStringLiteral("Page %1 has invalid dimensions.").arg(pageIndex + 1));
+    }
+
+    FPDF_BITMAP bitmap = FPDFBitmap_Create(width, height, 1);
+    if (bitmap == nullptr) {
+        return fail(errorCode, errorMessage, QStringLiteral("render_failed"),
+                    QStringLiteral("Could not allocate a %1 x %2 tile bitmap.")
+                        .arg(width)
+                        .arg(height));
+    }
+    const auto destroyBitmap = qScopeGuard([bitmap]() { FPDFBitmap_Destroy(bitmap); });
+
+    if (!FPDFBitmap_FillRect(bitmap, 0, 0, width, height, 0xFFFFFFFF)) {
+        return fail(errorCode, errorMessage, QStringLiteral("render_failed"),
+                    QStringLiteral("Could not initialize the tile bitmap."));
+    }
+    FPDF_RenderPageBitmap(bitmap, page, -x, -y, pageWidth, pageHeight, 0, 0);
+
+    if (FPDFBitmap_GetFormat(bitmap) != FPDFBitmap_BGRA) {
+        return fail(errorCode, errorMessage, QStringLiteral("render_failed"),
+                    QStringLiteral("PDFium returned an unsupported bitmap format."));
+    }
+    const void *buffer = FPDFBitmap_GetBuffer(bitmap);
+    const int stride = FPDFBitmap_GetStride(bitmap);
+    const qint64 bufferBytes = static_cast<qint64>(stride) * height;
+    if (buffer == nullptr || stride <= 0
+        || static_cast<qint64>(stride) < static_cast<qint64>(width) * 4
+        || bufferBytes > offlinepdf::protocol::kMaxRenderPixelBytes
+        || bufferBytes > static_cast<qint64>(offlinepdf::protocol::kMaxFramePayload
+                                             - offlinepdf::protocol::kRenderedTileHeaderSize)) {
+        return fail(errorCode, errorMessage, QStringLiteral("resource_limit"),
+                    QStringLiteral("The rendered tile buffer exceeds the allowed size."));
+    }
+
+    std::optional<QByteArray> encoded = offlinepdf::protocol::renderedTilePayload(
+        pageIndex, pageWidth, pageHeight, x, y, width, height, stride,
+        offlinepdf::protocol::PixelFormat::Bgra8888,
+        QByteArrayView(static_cast<const char *>(buffer), static_cast<qsizetype>(bufferBytes)));
+    if (!encoded.has_value()) {
+        return fail(errorCode, errorMessage, QStringLiteral("render_failed"),
+                    QStringLiteral("The rendered tile could not be encoded."));
+    }
+
+    if (payload != nullptr) {
+        *payload = std::move(*encoded);
+    }
+    return true;
+}
+
 void PdfiumDocument::close()
 {
     if (document_ != nullptr) {
