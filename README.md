@@ -4,7 +4,7 @@ PDForge is a PDF viewer and editor for Linux desktops. Core reading and editing 
 
 The initial desktop target is Fedora KDE Plasma, with portability to other Linux desktops as a goal.
 
-**Status:** Phase 1 is complete. Opening ordinary unencrypted PDFs, page navigation, zoom and fit controls, tiled rendering through the isolated PDFium worker, bounded in-memory caching, and worker request timeouts are implemented and tested. Phase 2 is next. Features are listed as available only after code and tests exist.
+**Status:** Phase 1 is complete and Phase 4 is in progress. Opening ordinary unencrypted PDFs, page navigation, zoom and fit controls, tiled rendering through the isolated PDFium worker, bounded in-memory caching, worker request timeouts, and basic PDF annotations are implemented and tested. Highlight, Underline, Freehand Ink, and Text note annotations can be persisted inside the PDF with safe Save As while preserving the original file. Phase 2 reading features are not yet complete. Features are listed as available only after code and tests exist.
 
 ## Technology
 
@@ -79,13 +79,19 @@ PDForge starts `pdforge-worker` from the same directory as the application execu
 ./build/release/bin/pdforge-worker --self-test
 ```
 
-Keyboard shortcuts include Ctrl+O to open, Ctrl+W to close, PgUp/PgDn for previous/next page, Ctrl+G to go to a page, Ctrl++/Ctrl+= and Ctrl+- for zoom, Ctrl+2 for 100% zoom, Ctrl+1 for fit width, and Ctrl+0 for fit page.
+Keyboard shortcuts include Ctrl+O to open, Ctrl+Shift+S for Save As, Ctrl+W to close, PgUp/PgDn for previous/next page, Ctrl+G to go to a page, Ctrl++/Ctrl+= and Ctrl+- for zoom, Ctrl+2 for 100% zoom, Ctrl+1 for fit width, and Ctrl+0 for fit page.
+
+## Annotations and saving
+
+The Annotate menu contains Highlight, Underline, Freehand Drawing, and Text Note tools. Highlight and Underline mark a dragged page area, Freehand Drawing records a mouse path, and Text Note opens a multi-line dialog after a page click. Annotations are stored in the worker's PDF document; draw or add annotations, then use File > Save As to write a new or explicitly overwritten PDF. Save As never silently overwrites the open source PDF, preserves the source if saving fails, and keeps the current document open after errors. The saved file includes PDF appearance streams so annotations appear when reopened without PDForge.
+
+Current limitations: Highlight and Underline use page areas because text selection is not yet implemented; strikethrough, shapes, text boxes, selecting/moving/deleting annotations, undo/redo, and an annotation sidebar are not yet implemented. PDFium's generated Underline appearance uses a fixed 1 pt line width, and sticky-note Text uses its standard 20×20 symbol.
 
 ## Testing and verification
 
-The test suite uses Qt's offscreen platform and does not require a display. It covers protocol validation, real PDFium worker rendering and errors, worker timeouts and restartability, tile caching and scheduling, and main-window interaction. The `pdfium-smoke` test runs the worker self-test against a generated PDF.
+The test suite uses Qt's offscreen platform and does not require a display. It covers protocol validation, real PDFium worker rendering and errors, worker timeouts and restartability, tile caching and scheduling, annotation creation/listing/save/reopen persistence, save-failure safety, and main-window interaction. The `pdfium-smoke` test runs the worker self-test against a generated PDF.
 
-Phase 1 verification was performed with networking disabled using a Linux network namespace:
+Phase 1 and the current annotation slice were verified with networking disabled using a Linux network namespace:
 
 ```sh
 unshare -Urn -- ctest --preset debug --output-on-failure
@@ -93,7 +99,7 @@ unshare -Urn -- ctest --preset release --output-on-failure
 unshare -Urn -- env QT_QPA_PLATFORM=offscreen timeout 3s ./build/release/bin/pdforge
 ```
 
-The final command is expected to exit with status 124 after the timeout while the application is running normally. On systems without user namespaces, use another network-disabled environment or disable networking manually. The tests open, render, navigate, and zoom PDFs through the real worker without network access.
+The final command is expected to exit with status 124 after the timeout while the application is running normally. On systems without user namespaces, use another network-disabled environment or disable networking manually. The tests open, render, navigate, zoom, annotate, and save PDFs through the real worker without network access.
 
 Worker isolation is checked by confirming that PDFium source references (`FPDF*`) occur only under `src/worker`, that `libpdforge-ui.a` has no undefined PDFium symbols, and that `pdforge` does not link `Qt6Network` or a PDFium shared library. The full test suites pass in this configuration under both Debug and Release builds.
 

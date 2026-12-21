@@ -71,3 +71,11 @@ Do not add SQLite, Tesseract, Leptonica, or OpenSSL until the related feature is
 **Status:** Accepted
 
 Implement one coherent feature group at a time. Each task updates documentation, builds, and runs relevant tests before the next begins. A feature is marked complete only when its behavior is covered by passing tests.
+
+## ADR-012: PDFium annotations and safe Save As
+
+**Status:** Accepted
+
+Store annotations in the PDF through PDFium's public annotation C API inside the worker: `Highlight`, `Underline`, `Ink`, and sticky-note `Text` subtypes, using additive version-1 protocol messages 16–21. All geometry uses PDF points and bounded JSON payloads; PDFium handles stay in the worker. Appearance streams are generated before `FPDF_SaveAsCopy` by rendering each annotated page with the `FPDF_ANNOT` flag. Because PDFium mutates annotation rectangles for Text and its color getter refuses annotations that have appearance streams, requested color, border width, and rectangle are preserved in custom annotation dictionary keys (`PDForgeColor`, `PDForgeBorder`, `PDForgeRect`) while unsupported annotation subtypes are preserved by the full-document save.
+
+Save As writes to a `mkstemp` file in the destination directory, fsyncs and closes it, reopens it with PDFium to validate page count, page dimensions, and annotation retention, rechecks source/destination state, then atomically renames and fsyncs the directory. It rejects saving onto the open source, symlinks, hard links, foreign-owned or changed destinations, and unexpected existing files without overwrite intent; failures keep the document open and clean up temporary files. Current PDFium limitations are accepted for this slice: generated Underline appearances use 1 pt lines, sticky-note Text uses PDFium's 20×20 symbol, and validation is not an independent parser. Highlight/Underline operate on dragged areas until text selection exists; redaction remains out of scope.

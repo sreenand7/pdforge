@@ -42,6 +42,8 @@ Status labels: **MVP** = required for first useful reader; **Later** = planned a
 | Flatten annotations | Advanced; warn that operation is destructive |
 | Edit existing PDF text and font properties | Advanced; feasibility review required |
 
+Current annotation slice implemented: drag-area Highlight and Underline, freehand Ink drawing, and sticky-note Text annotations, stored in the PDF and saved through safe Save As with source preservation and destination conflict checks. Strikethrough, glyph-level text selection, shapes and text boxes, move/resize/delete, properties/sidebar, comments, author/time metadata, and undo/redo remain later work.
+
 ## 3. Page management
 
 | Requirement | Priority |

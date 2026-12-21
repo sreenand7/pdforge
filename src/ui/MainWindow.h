@@ -3,10 +3,12 @@
 #include "pdf/Protocol.h"
 
 #include <QMainWindow>
+#include <QSet>
 #include <QSize>
 
 class PageView;
 class QAction;
+class QActionGroup;
 class QLabel;
 class QSpinBox;
 class QStackedWidget;
@@ -23,6 +25,8 @@ public:
 
     void openDocument(const QString &path);
     void closeDocument();
+    void saveDocumentAs(const QString &destination, bool overwrite = false);
+    bool hasUnsavedChanges() const;
 
 private:
     void createActions();
@@ -41,11 +45,24 @@ private:
     void handleDocumentError(quint64 requestId, const QString &code, const QString &message);
     void handleWorkerError(const QString &message);
     void handlePageRenderFailed(int pageIndex, const QString &code, const QString &message);
+    void chooseSaveDestination();
+    void handleDocumentSaved(quint64 requestId, const QString &path);
+    void handleSaveError(quint64 requestId, const QString &code, const QString &message);
+    void handleAnnotationRequested(const offlinepdf::protocol::Annotation &annotation);
+    void handleTextAnnotationRequested(
+        int pageIndex, const offlinepdf::protocol::AnnotationRect &rect);
+    void handleAnnotationCreated(quint64 requestId,
+                                 const offlinepdf::protocol::Annotation &annotation);
+    void handleAnnotationError(quint64 requestId, const QString &code, const QString &message);
+    bool submitAnnotation(const offlinepdf::protocol::Annotation &annotation);
     void clearPageView();
+    void clearAnnotationTool();
     void focusPageNumber();
     void updateDocumentUi();
+    void updateWindowTitle();
     void updateNavigationUi();
     void updateZoomUi();
+    void updateAnnotationUi();
     void updateRenderStateUi();
     void setBusy(bool busy);
     void showError(const QString &message);
@@ -54,6 +71,7 @@ private:
     WorkerClient *workerClient_ = nullptr;
     PageView *pageView_ = nullptr;
     QAction *openAction_ = nullptr;
+    QAction *saveAsAction_ = nullptr;
     QAction *closeAction_ = nullptr;
     QAction *quitAction_ = nullptr;
     QAction *previousPageAction_ = nullptr;
@@ -64,6 +82,11 @@ private:
     QAction *resetZoomAction_ = nullptr;
     QAction *fitPageAction_ = nullptr;
     QAction *fitWidthAction_ = nullptr;
+    QAction *highlightAction_ = nullptr;
+    QAction *underlineAction_ = nullptr;
+    QAction *inkAction_ = nullptr;
+    QAction *textAction_ = nullptr;
+    QActionGroup *annotationActionGroup_ = nullptr;
     QAction *aboutAction_ = nullptr;
     QStackedWidget *contentStack_ = nullptr;
     QWidget *emptyState_ = nullptr;
@@ -80,11 +103,15 @@ private:
 
     QString currentDocumentPath_;
     QString pendingOpenPath_;
+    QString lastSavedPath_;
     offlinepdf::protocol::DocumentMetadata documentMetadata_;
     quint64 openRequestId_ = 0;
     quint64 closeRequestId_ = 0;
+    quint64 saveRequestId_ = 0;
+    QSet<quint64> pendingAnnotationRequests_;
     bool documentOpen_ = false;
     bool busy_ = false;
+    bool documentModified_ = false;
     bool pageRenderFailed_ = false;
     bool updatingPageSpinBox_ = false;
 };

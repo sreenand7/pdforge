@@ -33,6 +33,14 @@ private slots:
     void rejectsInvalidRenderTilePayloads();
     void roundTripsRenderedTilePayload();
     void rejectsInvalidRenderedTilePayloads();
+    void roundTripsAnnotationPayloads();
+    void rejectsInvalidAnnotationPayloads();
+    void roundTripsAnnotationListPayload();
+    void rejectsInvalidAnnotationListPayloads();
+    void roundTripsSaveDocumentPayload();
+    void rejectsInvalidSaveDocumentPayloads();
+    void roundTripsDocumentSavedPayload();
+    void rejectsInvalidDocumentSavedPayloads();
 };
 
 void ProtocolTest::roundTripsFrameInPartialReads()
@@ -571,6 +579,458 @@ void ProtocolTest::rejectsInvalidRenderedTilePayloads()
     emptyTile.stride = 4;
     emptyTile.pixels = QByteArray(3, '\0');
     QVERIFY(!offlinepdf::protocol::renderedTilePayload(emptyTile).has_value());
+}
+
+void ProtocolTest::roundTripsAnnotationPayloads()
+{
+    offlinepdf::protocol::Annotation highlight;
+    highlight.pageIndex = 2;
+    highlight.type = offlinepdf::protocol::AnnotationType::Highlight;
+    highlight.rect = offlinepdf::protocol::AnnotationRect{10.5, 20.25, 110.5, 40.25};
+    highlight.color = offlinepdf::protocol::AnnotationColor{255, 235, 59, 128};
+    highlight.borderWidth = 1.5;
+
+    QByteArray payload = offlinepdf::protocol::annotationPayload(highlight);
+    offlinepdf::protocol::Annotation decoded;
+    QString error;
+    QVERIFY(offlinepdf::protocol::parseAnnotationPayload(payload, decoded, &error));
+    QCOMPARE(decoded.pageIndex, 2);
+    QCOMPARE(decoded.type, offlinepdf::protocol::AnnotationType::Highlight);
+    QCOMPARE(decoded.rect.left, 10.5);
+    QCOMPARE(decoded.rect.bottom, 20.25);
+    QCOMPARE(decoded.rect.right, 110.5);
+    QCOMPARE(decoded.rect.top, 40.25);
+    QCOMPARE(decoded.color.red, quint8(255));
+    QCOMPARE(decoded.color.green, quint8(235));
+    QCOMPARE(decoded.color.blue, quint8(59));
+    QCOMPARE(decoded.color.alpha, quint8(128));
+    QCOMPARE(decoded.borderWidth, 1.5);
+    QVERIFY(decoded.strokes.isEmpty());
+    QVERIFY(decoded.text.isEmpty());
+
+    offlinepdf::protocol::Annotation ink;
+    ink.pageIndex = 0;
+    ink.type = offlinepdf::protocol::AnnotationType::Ink;
+    ink.rect = offlinepdf::protocol::AnnotationRect{5.0, 5.0, 50.0, 50.0};
+    ink.color = offlinepdf::protocol::AnnotationColor{30, 64, 175, 255};
+    ink.borderWidth = 2.0;
+    ink.strokes = {
+        QList<offlinepdf::protocol::AnnotationPoint>{
+            offlinepdf::protocol::AnnotationPoint{10.0, 10.0},
+            offlinepdf::protocol::AnnotationPoint{20.0, 30.0},
+        },
+        QList<offlinepdf::protocol::AnnotationPoint>{
+            offlinepdf::protocol::AnnotationPoint{5.0, 48.0},
+            offlinepdf::protocol::AnnotationPoint{50.0, 5.0},
+        },
+    };
+
+    payload = offlinepdf::protocol::annotationPayload(ink);
+    QVERIFY(offlinepdf::protocol::parseCreateAnnotationPayload(payload, decoded, &error));
+    QCOMPARE(decoded.type, offlinepdf::protocol::AnnotationType::Ink);
+    QCOMPARE(decoded.strokes.size(), 2);
+    QCOMPARE(decoded.strokes.at(0).size(), 2);
+    QCOMPARE(decoded.strokes.at(0).at(1).x, 20.0);
+    QCOMPARE(decoded.strokes.at(0).at(1).y, 30.0);
+    QCOMPARE(decoded.strokes.at(1).at(1).x, 50.0);
+    QCOMPARE(decoded.color.red, quint8(30));
+
+    offlinepdf::protocol::Annotation text;
+    text.pageIndex = 1;
+    text.type = offlinepdf::protocol::AnnotationType::Text;
+    text.rect = offlinepdf::protocol::AnnotationRect{100.0, 200.0, 120.0, 220.0};
+    text.color = offlinepdf::protocol::AnnotationColor{255, 220, 0, 255};
+    text.borderWidth = 1.0;
+    text.text = QStringLiteral("Line one\nLine two \u00e9");
+
+    payload = offlinepdf::protocol::annotationPayload(text);
+    QVERIFY(offlinepdf::protocol::parseAnnotationPayload(payload, decoded, &error));
+    QCOMPARE(decoded.type, offlinepdf::protocol::AnnotationType::Text);
+    QCOMPARE(decoded.text, text.text);
+    QCOMPARE(decoded.rect.right, 120.0);
+    QVERIFY(decoded.strokes.isEmpty());
+}
+
+void ProtocolTest::rejectsInvalidAnnotationPayloads()
+{
+    offlinepdf::protocol::Annotation decoded;
+    QString error;
+
+    const auto baseObject = []() {
+        return QJsonObject{
+            {QStringLiteral("pageIndex"), 0},
+            {QStringLiteral("type"), 3},
+            {QStringLiteral("rect"),
+             QJsonObject{
+                 {QStringLiteral("left"), 0},
+                 {QStringLiteral("bottom"), 0},
+                 {QStringLiteral("right"), 10},
+                 {QStringLiteral("top"), 10},
+             }},
+            {QStringLiteral("color"),
+             QJsonObject{
+                 {QStringLiteral("red"), 0},
+                 {QStringLiteral("green"), 0},
+                 {QStringLiteral("blue"), 0},
+                 {QStringLiteral("alpha"), 255},
+             }},
+            {QStringLiteral("borderWidth"), 2.0},
+            {QStringLiteral("strokes"),
+             QJsonArray{QJsonArray{
+                 QJsonObject{{QStringLiteral("x"), 1}, {QStringLiteral("y"), 1}},
+                 QJsonObject{{QStringLiteral("x"), 9}, {QStringLiteral("y"), 9}},
+             }}},
+        };
+    };
+
+    QVERIFY(!offlinepdf::protocol::parseAnnotationPayload(
+        offlinepdf::protocol::encodeJsonObject(QJsonObject{}), decoded, &error));
+    QVERIFY(!error.isEmpty());
+
+    error.clear();
+    QJsonObject object = baseObject();
+    object.insert(QStringLiteral("type"), 5);
+    QVERIFY(!offlinepdf::protocol::parseAnnotationPayload(rawJson(object), decoded, &error));
+
+    error.clear();
+    object = baseObject();
+    object.insert(QStringLiteral("type"), 1.5);
+    QVERIFY(!offlinepdf::protocol::parseAnnotationPayload(rawJson(object), decoded, &error));
+
+    error.clear();
+    object = baseObject();
+    object.insert(QStringLiteral("pageIndex"), -1);
+    QVERIFY(!offlinepdf::protocol::parseAnnotationPayload(rawJson(object), decoded, &error));
+
+    error.clear();
+    object = baseObject();
+    object.insert(QStringLiteral("rect"),
+                  QJsonObject{{QStringLiteral("left"), 10},
+                              {QStringLiteral("bottom"), 0},
+                              {QStringLiteral("right"), 0},
+                              {QStringLiteral("top"), 10}});
+    QVERIFY(!offlinepdf::protocol::parseAnnotationPayload(rawJson(object), decoded, &error));
+
+    error.clear();
+    object = baseObject();
+    object.insert(QStringLiteral("rect"),
+                  QJsonObject{{QStringLiteral("left"), 0},
+                              {QStringLiteral("bottom"), 0},
+                              {QStringLiteral("right"), 0},
+                              {QStringLiteral("top"), 10}});
+    QVERIFY(!offlinepdf::protocol::parseAnnotationPayload(rawJson(object), decoded, &error));
+
+    error.clear();
+    object = baseObject();
+    object.insert(QStringLiteral("color"),
+                  QJsonObject{{QStringLiteral("red"), 256},
+                              {QStringLiteral("green"), 0},
+                              {QStringLiteral("blue"), 0},
+                              {QStringLiteral("alpha"), 255}});
+    QVERIFY(!offlinepdf::protocol::parseAnnotationPayload(rawJson(object), decoded, &error));
+
+    error.clear();
+    object = baseObject();
+    object.insert(QStringLiteral("color"),
+                  QJsonObject{{QStringLiteral("red"), 12.5},
+                              {QStringLiteral("green"), 0},
+                              {QStringLiteral("blue"), 0},
+                              {QStringLiteral("alpha"), 255}});
+    QVERIFY(!offlinepdf::protocol::parseAnnotationPayload(rawJson(object), decoded, &error));
+
+    error.clear();
+    object = baseObject();
+    object.insert(QStringLiteral("borderWidth"), 0.0);
+    QVERIFY(!offlinepdf::protocol::parseAnnotationPayload(rawJson(object), decoded, &error));
+
+    error.clear();
+    object = baseObject();
+    object.insert(QStringLiteral("borderWidth"),
+                  offlinepdf::protocol::kMaxAnnotationBorderWidth + 1.0);
+    QVERIFY(!offlinepdf::protocol::parseAnnotationPayload(rawJson(object), decoded, &error));
+
+    error.clear();
+    object = baseObject();
+    object.insert(QStringLiteral("strokes"), QJsonArray{});
+    QVERIFY(!offlinepdf::protocol::parseAnnotationPayload(rawJson(object), decoded, &error));
+
+    error.clear();
+    object = baseObject();
+    object.insert(QStringLiteral("strokes"),
+                  QJsonArray{QJsonArray{QJsonObject{{QStringLiteral("x"), 1},
+                                                    {QStringLiteral("y"), 1}}}});
+    QVERIFY(!offlinepdf::protocol::parseAnnotationPayload(rawJson(object), decoded, &error));
+
+    error.clear();
+    object = baseObject();
+    object.insert(QStringLiteral("strokes"),
+                  QJsonArray{QJsonArray{
+                      QJsonObject{{QStringLiteral("x"), 1}, {QStringLiteral("y"), 1}},
+                      QJsonObject{{QStringLiteral("x"), 11}, {QStringLiteral("y"), 9}},
+                  }});
+    QVERIFY(!offlinepdf::protocol::parseAnnotationPayload(rawJson(object), decoded, &error));
+
+    error.clear();
+    object = baseObject();
+    object.insert(QStringLiteral("type"), 1);
+    QVERIFY(!offlinepdf::protocol::parseAnnotationPayload(rawJson(object), decoded, &error));
+
+    error.clear();
+    object = baseObject();
+    object.insert(QStringLiteral("type"), 1);
+    object.remove(QStringLiteral("strokes"));
+    object.insert(QStringLiteral("text"), QStringLiteral("not allowed"));
+    QVERIFY(!offlinepdf::protocol::parseAnnotationPayload(rawJson(object), decoded, &error));
+
+    error.clear();
+    object = baseObject();
+    object.insert(QStringLiteral("type"), 4);
+    object.remove(QStringLiteral("strokes"));
+    object.insert(QStringLiteral("text"), QStringLiteral("   "));
+    QVERIFY(!offlinepdf::protocol::parseAnnotationPayload(rawJson(object), decoded, &error));
+
+    error.clear();
+    object = baseObject();
+    object.insert(QStringLiteral("type"), 4);
+    object.remove(QStringLiteral("strokes"));
+    object.insert(QStringLiteral("name"), QStringLiteral("x"));
+    QVERIFY(!offlinepdf::protocol::parseAnnotationPayload(rawJson(object), decoded, &error));
+
+    error.clear();
+    object = baseObject();
+    object.insert(QStringLiteral("type"), 4);
+    object.remove(QStringLiteral("strokes"));
+    object.insert(QStringLiteral("text"), QString(offlinepdf::protocol::kMaxAnnotationTextLength + 1,
+                                                 QLatin1Char('a')));
+    QVERIFY(!offlinepdf::protocol::parseAnnotationPayload(rawJson(object), decoded, &error));
+
+    error.clear();
+    object = baseObject();
+    QJsonArray emptyStrokes;
+    for (int index = 0; index <= offlinepdf::protocol::kMaxAnnotationStrokes; ++index) {
+        emptyStrokes.append(QJsonArray{});
+    }
+    object.insert(QStringLiteral("strokes"), emptyStrokes);
+    QVERIFY(!offlinepdf::protocol::parseAnnotationPayload(rawJson(object), decoded, &error));
+
+    error.clear();
+    object = baseObject();
+    object.insert(QStringLiteral("strokes"), QStringLiteral("not an array"));
+    QVERIFY(!offlinepdf::protocol::parseAnnotationPayload(rawJson(object), decoded, &error));
+}
+
+void ProtocolTest::roundTripsAnnotationListPayload()
+{
+    offlinepdf::protocol::Annotation first;
+    first.pageIndex = 0;
+    first.type = offlinepdf::protocol::AnnotationType::Underline;
+    first.rect = offlinepdf::protocol::AnnotationRect{1.0, 2.0, 30.0, 4.0};
+    first.color = offlinepdf::protocol::AnnotationColor{220, 38, 38, 255};
+    first.borderWidth = 1.0;
+
+    offlinepdf::protocol::Annotation second;
+    second.pageIndex = 1;
+    second.type = offlinepdf::protocol::AnnotationType::Text;
+    second.rect = offlinepdf::protocol::AnnotationRect{10.0, 10.0, 30.0, 30.0};
+    second.color = offlinepdf::protocol::AnnotationColor{255, 220, 0, 255};
+    second.borderWidth = 1.0;
+    second.text = QStringLiteral("A note");
+
+    const QByteArray payload =
+        offlinepdf::protocol::annotationListPayload(QList<offlinepdf::protocol::Annotation>{
+            first,
+            second,
+        });
+    QList<offlinepdf::protocol::Annotation> decoded;
+    QString error;
+    QVERIFY(offlinepdf::protocol::parseAnnotationListPayload(payload, decoded, &error));
+    QCOMPARE(decoded.size(), 2);
+    QCOMPARE(decoded.at(0).type, offlinepdf::protocol::AnnotationType::Underline);
+    QCOMPARE(decoded.at(0).color.green, quint8(38));
+    QCOMPARE(decoded.at(1).pageIndex, 1);
+    QCOMPARE(decoded.at(1).text, QStringLiteral("A note"));
+
+    QVERIFY(offlinepdf::protocol::parseAnnotationListPayload(
+        offlinepdf::protocol::annotationListPayload({}), decoded, &error));
+    QVERIFY(decoded.isEmpty());
+}
+
+void ProtocolTest::rejectsInvalidAnnotationListPayloads()
+{
+    QList<offlinepdf::protocol::Annotation> decoded;
+    QString error;
+
+    QVERIFY(!offlinepdf::protocol::parseAnnotationListPayload(
+        offlinepdf::protocol::encodeJsonObject(QJsonObject{}), decoded, &error));
+    QVERIFY(!error.isEmpty());
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseAnnotationListPayload(
+        rawJson(QJsonObject{{QStringLiteral("annotations"), 42}}), decoded, &error));
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseAnnotationListPayload(
+        rawJson(QJsonObject{{QStringLiteral("annotations"), QJsonArray{42}}}), decoded, &error));
+
+    error.clear();
+    QJsonArray tooMany;
+    for (int index = 0; index <= offlinepdf::protocol::kMaxAnnotationListCount; ++index) {
+        tooMany.append(QJsonObject{});
+    }
+    QVERIFY(!offlinepdf::protocol::parseAnnotationListPayload(
+        rawJson(QJsonObject{{QStringLiteral("annotations"), tooMany}}), decoded, &error));
+    QVERIFY(error.contains(QStringLiteral("too many")));
+}
+
+void ProtocolTest::roundTripsSaveDocumentPayload()
+{
+    offlinepdf::protocol::SaveDocumentRequest original;
+    original.destination = QStringLiteral("/tmp/saved document.pdf");
+    original.overwrite = true;
+    original.expectedDestination =
+        offlinepdf::protocol::DestinationSnapshot{true, 1234, 1700000000123LL};
+
+    const QByteArray payload = offlinepdf::protocol::saveDocumentPayload(original);
+    offlinepdf::protocol::SaveDocumentRequest decoded;
+    QString error;
+    QVERIFY(offlinepdf::protocol::parseSaveDocumentPayload(payload, decoded, &error));
+    QCOMPARE(decoded.destination, original.destination);
+    QCOMPARE(decoded.overwrite, true);
+    QVERIFY(decoded.expectedDestination.has_value());
+    QCOMPARE(decoded.expectedDestination->exists, true);
+    QCOMPARE(decoded.expectedDestination->size, 1234);
+    QCOMPARE(decoded.expectedDestination->lastModifiedMs, 1700000000123LL);
+
+    offlinepdf::protocol::SaveDocumentRequest minimal;
+    minimal.destination = QStringLiteral("/tmp/new.pdf");
+    const QByteArray minimalPayload = offlinepdf::protocol::saveDocumentPayload(minimal);
+    QVERIFY(offlinepdf::protocol::parseSaveDocumentPayload(minimalPayload, decoded, &error));
+    QCOMPARE(decoded.destination, minimal.destination);
+    QCOMPARE(decoded.overwrite, false);
+    QVERIFY(!decoded.expectedDestination.has_value());
+
+    const QByteArray raw = rawJson(QJsonObject{
+        {QStringLiteral("destination"), QStringLiteral("/tmp/new.pdf")},
+        {QStringLiteral("expectedDestination"), QJsonValue::Null},
+    });
+    QVERIFY(offlinepdf::protocol::parseSaveDocumentPayload(raw, decoded, &error));
+    QVERIFY(!decoded.expectedDestination.has_value());
+}
+
+void ProtocolTest::rejectsInvalidSaveDocumentPayloads()
+{
+    offlinepdf::protocol::SaveDocumentRequest decoded;
+    QString error;
+
+    QVERIFY(!offlinepdf::protocol::parseSaveDocumentPayload(
+        offlinepdf::protocol::encodeJsonObject(QJsonObject{}), decoded, &error));
+    QVERIFY(!error.isEmpty());
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseSaveDocumentPayload(
+        rawJson(QJsonObject{{QStringLiteral("destination"), 42}}), decoded, &error));
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseSaveDocumentPayload(
+        rawJson(QJsonObject{{QStringLiteral("destination"), QString()}}), decoded, &error));
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseSaveDocumentPayload(
+        offlinepdf::protocol::saveDocumentPayload(offlinepdf::protocol::SaveDocumentRequest{
+            QStringLiteral("/tmp/a.pdf") + QChar('\0') + QStringLiteral("b"),
+            false,
+            std::nullopt,
+        }),
+        decoded, &error));
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseSaveDocumentPayload(
+        rawJson(QJsonObject{
+            {QStringLiteral("destination"),
+             QString(offlinepdf::protocol::kMaxSavePathLength + 1, QLatin1Char('a'))},
+        }),
+        decoded, &error));
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseSaveDocumentPayload(
+        rawJson(QJsonObject{
+            {QStringLiteral("destination"), QStringLiteral("/tmp/a.pdf")},
+            {QStringLiteral("overwrite"), 1},
+        }),
+        decoded, &error));
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseSaveDocumentPayload(
+        rawJson(QJsonObject{
+            {QStringLiteral("destination"), QStringLiteral("/tmp/a.pdf")},
+            {QStringLiteral("expectedDestination"), 1},
+        }),
+        decoded, &error));
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseSaveDocumentPayload(
+        rawJson(QJsonObject{
+            {QStringLiteral("destination"), QStringLiteral("/tmp/a.pdf")},
+            {QStringLiteral("expectedDestination"),
+             QJsonObject{{QStringLiteral("size"), 10},
+                         {QStringLiteral("lastModifiedMs"), 20}}},
+        }),
+        decoded, &error));
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseSaveDocumentPayload(
+        rawJson(QJsonObject{
+            {QStringLiteral("destination"), QStringLiteral("/tmp/a.pdf")},
+            {QStringLiteral("expectedDestination"),
+             QJsonObject{{QStringLiteral("exists"), true},
+                         {QStringLiteral("size"), -1},
+                         {QStringLiteral("lastModifiedMs"), 20}}},
+        }),
+        decoded, &error));
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseSaveDocumentPayload(
+        rawJson(QJsonObject{
+            {QStringLiteral("destination"), QStringLiteral("/tmp/a.pdf")},
+            {QStringLiteral("expectedDestination"),
+             QJsonObject{{QStringLiteral("exists"), true},
+                         {QStringLiteral("size"), 1.5},
+                         {QStringLiteral("lastModifiedMs"), 20}}},
+        }),
+        decoded, &error));
+}
+
+void ProtocolTest::roundTripsDocumentSavedPayload()
+{
+    const QString path = QStringLiteral("/tmp/annotated \u00e9.pdf");
+    QString decoded;
+    QString error;
+    QVERIFY(offlinepdf::protocol::parseDocumentSavedPayload(
+        offlinepdf::protocol::documentSavedPayload(path), decoded, &error));
+    QCOMPARE(decoded, path);
+}
+
+void ProtocolTest::rejectsInvalidDocumentSavedPayloads()
+{
+    QString decoded;
+    QString error;
+
+    QVERIFY(!offlinepdf::protocol::parseDocumentSavedPayload(
+        offlinepdf::protocol::encodeJsonObject(QJsonObject{}), decoded, &error));
+    QVERIFY(!error.isEmpty());
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseDocumentSavedPayload(
+        rawJson(QJsonObject{{QStringLiteral("path"), 42}}), decoded, &error));
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseDocumentSavedPayload(
+        offlinepdf::protocol::documentSavedPayload(QString()), decoded, &error));
+
+    error.clear();
+    QVERIFY(!offlinepdf::protocol::parseDocumentSavedPayload(
+        offlinepdf::protocol::documentSavedPayload(QStringLiteral("/tmp/a") + QChar('\0')),
+        decoded, &error));
 }
 
 QTEST_GUILESS_MAIN(ProtocolTest)

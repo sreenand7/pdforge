@@ -4,7 +4,10 @@
 
 #include <QEvent>
 #include <QImage>
+#include <QMouseEvent>
 #include <QPainter>
+#include <QPen>
+#include <QPolygonF>
 #include <QScrollBar>
 #include <QTimer>
 
@@ -21,10 +24,41 @@ constexpr qreal kMinZoomPercent = 10.0;
 constexpr qreal kMaxZoomPercent = 800.0;
 constexpr int kPageMargin = 16;
 constexpr int kMaxPrefetchTiles = 12;
+constexpr qreal kTextNoteSizePoints = 20.0;
+constexpr qreal kInkBorderWidth = 2.0;
+constexpr qreal kMinimumAnnotationDragPixels = 3.0;
+constexpr qreal kInkMinimumPointDistancePixels = 0.75;
 constexpr std::array<qreal, 12> kZoomSteps = {
     10.0, 25.0, 50.0, 75.0, 100.0, 125.0,
     150.0, 200.0, 300.0, 400.0, 600.0, 800.0,
 };
+
+QColor annotationColor(PageView::AnnotationTool tool)
+{
+    switch (tool) {
+    case PageView::AnnotationTool::Highlight:
+        return QColor(255, 235, 59, 128);
+    case PageView::AnnotationTool::Underline:
+        return QColor(220, 38, 38, 255);
+    case PageView::AnnotationTool::Ink:
+        return QColor(30, 64, 175, 255);
+    case PageView::AnnotationTool::Text:
+        return QColor(255, 220, 0, 255);
+    case PageView::AnnotationTool::None:
+        break;
+    }
+    return QColor(0, 0, 0, 255);
+}
+
+offlinepdf::protocol::AnnotationColor protocolColor(const QColor &color)
+{
+    offlinepdf::protocol::AnnotationColor result;
+    result.red = static_cast<quint8>(color.red());
+    result.green = static_cast<quint8>(color.green());
+    result.blue = static_cast<quint8>(color.blue());
+    result.alpha = static_cast<quint8>(color.alpha());
+    return result;
+}
 
 } // namespace
 
@@ -66,6 +100,7 @@ void PageView::setDocument(const offlinepdf::protocol::DocumentMetadata &metadat
     failedKeys_.clear();
     rendering_ = false;
     resizePending_ = false;
+    resetAnnotationInteraction();
 
     updateLayout(true);
     emit pageChanged(currentPage_);
@@ -86,6 +121,9 @@ void PageView::clearDocument()
     inFlightTiles_.clear();
     inFlightKeys_.clear();
     failedKeys_.clear();
+    annotationTool_ = AnnotationTool::None;
+    resetAnnotationInteraction();
+    viewport()->setCursor(Qt::ArrowCursor);
 
     layoutUpdating_ = true;
     horizontalScrollBar()->setRange(0, 0);
@@ -150,6 +188,39 @@ qsizetype PageView::cachedBytes() const
     return cache_.byteSize();
 }
 
+void PageView::setAnnotationTool(AnnotationTool tool)
+{
+    if (annotationTool_ == tool) {
+        return;
+    }
+    annotationTool_ = tool;
+    resetAnnotationInteraction();
+    viewport()->setCursor(tool == AnnotationTool::None ? Qt::ArrowCursor : Qt::CrossCursor);
+    viewport()->update();
+}
+
+PageView::AnnotationTool PageView::annotationTool() const
+{
+    return annotationTool_;
+}
+
+void PageView::invalidateCurrentPage()
+{
+    if (!hasDocument()) {
+        return;
+    }
+
+    documentGeneration_ = nextDocumentGeneration_++;
+    cache_.clear();
+    failedKeys_.clear();
+    discardInFlightTiles();
+    pendingTiles_.clear();
+    resetAnnotationInteraction();
+    updateVisibleTiles();
+    viewport()->update();
+    requestNextTile();
+}
+
 void PageView::goToPage(int pageIndex)
 {
     if (!hasDocument() || pageIndex < 0 || pageIndex >= metadata_.pageCount
@@ -160,6 +231,7 @@ void PageView::goToPage(int pageIndex)
     currentPage_ = pageIndex;
     failedKeys_.clear();
     discardInFlightTiles();
+    resetAnnotationInteraction();
     recomputeZoomForMode();
     updateLayout(true);
     emit pageChanged(currentPage_);
@@ -253,6 +325,26 @@ bool PageView::viewportEvent(QEvent *event)
             resizePending_ = true;
         } else if (hasDocument()) {
             handleViewportResize();
+        }
+    }
+    if (event->type() == QEvent::MouseButtonPress && hasDocument()
+        && annotationTool_ != AnnotationTool::None) {
+        auto *mouseEvent = static_cast<QMouseEvent *>(event);
+        if (mouseEvent->button() == Qt::LeftButton
+            && handleAnnotationMousePress(mouseEvent->position())) {
+            return true;
+        }
+    }
+    if (event->type() == QEvent::MouseMove && annotationDragActive_) {
+        auto *mouseEvent = static_cast<QMouseEvent *>(event);
+        handleAnnotationMouseMove(mouseEvent->position());
+        return true;
+    }
+    if (event->type() == QEvent::MouseButtonRelease && annotationDragActive_) {
+        auto *mouseEvent = static_cast<QMouseEvent *>(event);
+        if (mouseEvent->button() == Qt::LeftButton) {
+            handleAnnotationMouseRelease(mouseEvent->position());
+            return true;
         }
     }
     return QAbstractScrollArea::viewportEvent(event);
@@ -376,6 +468,256 @@ void PageView::paintViewport()
             painter.drawImage(target, *image);
         }
     }
+
+    paintAnnotationPreview(painter);
+}
+
+void PageView::paintAnnotationPreview(QPainter &painter) const
+{
+    if (!annotationDragActive_ || annotationTool_ == AnnotationTool::None
+        || annotationTool_ == AnnotationTool::Text) {
+        return;
+    }
+
+    const offlinepdf::protocol::PageSize page = currentPageSize();
+    if (!(page.width > 0.0) || !(page.height > 0.0)) {
+        return;
+    }
+
+    if (annotationTool_ == AnnotationTool::Highlight
+        || annotationTool_ == AnnotationTool::Underline) {
+        const QPointF start = pagePointToViewport(annotationDragStartPage_);
+        const QPointF current = pagePointToViewport(annotationDragCurrentPage_);
+        const QRectF rect = QRectF(start, current).normalized();
+        const QColor color = annotationColor(annotationTool_);
+        if (annotationTool_ == AnnotationTool::Highlight) {
+            QColor fill = color;
+            fill.setAlpha(90);
+            painter.fillRect(rect, fill);
+            QColor outline = color;
+            outline.setAlpha(180);
+            painter.setPen(QPen(outline, 1.0));
+            painter.drawRect(rect);
+        } else {
+            painter.setPen(QPen(color, 1.5));
+            painter.drawLine(QPointF(rect.left(), rect.bottom()),
+                             QPointF(rect.right(), rect.bottom()));
+        }
+        return;
+    }
+
+    if (annotationTool_ == AnnotationTool::Ink && inkPoints_.size() >= 2) {
+        QPolygonF polyline;
+        polyline.reserve(inkPoints_.size());
+        for (const QPointF &point : inkPoints_) {
+            polyline.append(pagePointToViewport(point));
+        }
+        const QRectF pageRect = pageRectInViewport();
+        const qreal pixelsPerPoint = pageRect.width() / page.width;
+        QPen pen(annotationColor(AnnotationTool::Ink),
+                 std::max<qreal>(1.0, kInkBorderWidth * pixelsPerPoint));
+        pen.setCapStyle(Qt::RoundCap);
+        pen.setJoinStyle(Qt::RoundJoin);
+        painter.setPen(pen);
+        painter.drawPolyline(polyline);
+    }
+}
+
+bool PageView::handleAnnotationMousePress(const QPointF &position)
+{
+    if (!hasDocument() || annotationTool_ == AnnotationTool::None) {
+        return false;
+    }
+
+    QPointF pagePoint;
+    if (!viewportToPagePoint(position, false, &pagePoint)) {
+        return false;
+    }
+
+    if (annotationTool_ == AnnotationTool::Text) {
+        const offlinepdf::protocol::PageSize page = currentPageSize();
+        const qreal width = std::min(kTextNoteSizePoints, page.width);
+        const qreal height = std::min(kTextNoteSizePoints, page.height);
+        const qreal left = std::clamp(pagePoint.x() - width / 2.0, 0.0,
+                                      std::max(0.0, page.width - width));
+        const qreal bottom = std::clamp(pagePoint.y() - height / 2.0, 0.0,
+                                        std::max(0.0, page.height - height));
+        offlinepdf::protocol::AnnotationRect rect;
+        rect.left = left;
+        rect.bottom = bottom;
+        rect.right = left + width;
+        rect.top = bottom + height;
+        if (rect.right > rect.left && rect.top > rect.bottom) {
+            emit textAnnotationRequested(currentPage_, rect);
+        }
+        return true;
+    }
+
+    annotationDragActive_ = true;
+    annotationDragStartViewport_ = position;
+    annotationDragStartPage_ = pagePoint;
+    annotationDragCurrentPage_ = pagePoint;
+    inkPoints_.clear();
+    if (annotationTool_ == AnnotationTool::Ink) {
+        inkPoints_.append(pagePoint);
+    }
+    viewport()->update();
+    return true;
+}
+
+void PageView::handleAnnotationMouseMove(const QPointF &position)
+{
+    if (!annotationDragActive_) {
+        return;
+    }
+
+    QPointF pagePoint;
+    if (!viewportToPagePoint(position, true, &pagePoint)) {
+        return;
+    }
+    annotationDragCurrentPage_ = pagePoint;
+
+    if (annotationTool_ == AnnotationTool::Ink && !inkPoints_.isEmpty()
+        && inkPoints_.size()
+            < offlinepdf::protocol::kMaxAnnotationPointsPerStroke) {
+        const QPointF lastViewport = pagePointToViewport(inkPoints_.last());
+        const qreal dx = position.x() - lastViewport.x();
+        const qreal dy = position.y() - lastViewport.y();
+        if (std::hypot(dx, dy) >= kInkMinimumPointDistancePixels) {
+            inkPoints_.append(pagePoint);
+        }
+    }
+    viewport()->update();
+}
+
+void PageView::handleAnnotationMouseRelease(const QPointF &position)
+{
+    if (!annotationDragActive_) {
+        return;
+    }
+
+    QPointF pagePoint;
+    if (viewportToPagePoint(position, true, &pagePoint)) {
+        annotationDragCurrentPage_ = pagePoint;
+    }
+
+    if (annotationTool_ == AnnotationTool::Ink) {
+        if (!inkPoints_.isEmpty()
+            && inkPoints_.size()
+                < offlinepdf::protocol::kMaxAnnotationPointsPerStroke) {
+            const QPointF last = inkPoints_.last();
+            if (std::hypot(annotationDragCurrentPage_.x() - last.x(),
+                           annotationDragCurrentPage_.y() - last.y())
+                > 1.0e-6) {
+                inkPoints_.append(annotationDragCurrentPage_);
+            }
+        }
+        if (inkPoints_.size() >= 2) {
+            qreal left = inkPoints_.first().x();
+            qreal right = left;
+            qreal bottom = inkPoints_.first().y();
+            qreal top = bottom;
+            for (const QPointF &point : inkPoints_) {
+                left = std::min(left, point.x());
+                right = std::max(right, point.x());
+                bottom = std::min(bottom, point.y());
+                top = std::max(top, point.y());
+            }
+            const qreal padding = kInkBorderWidth / 2.0;
+            offlinepdf::protocol::Annotation annotation;
+            annotation.pageIndex = currentPage_;
+            annotation.type = offlinepdf::protocol::AnnotationType::Ink;
+            annotation.rect = {left - padding, bottom - padding, right + padding,
+                               top + padding};
+            annotation.color =
+                protocolColor(annotationColor(AnnotationTool::Ink));
+            annotation.borderWidth = kInkBorderWidth;
+            QList<offlinepdf::protocol::AnnotationPoint> stroke;
+            stroke.reserve(inkPoints_.size());
+            for (const QPointF &point : inkPoints_) {
+                stroke.append(offlinepdf::protocol::AnnotationPoint{point.x(), point.y()});
+            }
+            annotation.strokes.append(std::move(stroke));
+            emit annotationRequested(annotation);
+        }
+    } else if (annotationTool_ == AnnotationTool::Highlight
+               || annotationTool_ == AnnotationTool::Underline) {
+        const qreal dx = position.x() - annotationDragStartViewport_.x();
+        const qreal dy = position.y() - annotationDragStartViewport_.y();
+        if (std::hypot(dx, dy) >= kMinimumAnnotationDragPixels) {
+            offlinepdf::protocol::AnnotationRect rect;
+            rect.left = std::min(annotationDragStartPage_.x(),
+                                 annotationDragCurrentPage_.x());
+            rect.right = std::max(annotationDragStartPage_.x(),
+                                  annotationDragCurrentPage_.x());
+            rect.bottom = std::min(annotationDragStartPage_.y(),
+                                   annotationDragCurrentPage_.y());
+            rect.top = std::max(annotationDragStartPage_.y(),
+                                annotationDragCurrentPage_.y());
+            if (rect.right - rect.left > 1.0e-4 && rect.top - rect.bottom > 1.0e-4) {
+                offlinepdf::protocol::Annotation annotation;
+                annotation.pageIndex = currentPage_;
+                annotation.type =
+                    annotationTool_ == AnnotationTool::Highlight
+                    ? offlinepdf::protocol::AnnotationType::Highlight
+                    : offlinepdf::protocol::AnnotationType::Underline;
+                annotation.rect = rect;
+                annotation.color = protocolColor(annotationColor(annotationTool_));
+                annotation.borderWidth = 1.0;
+                emit annotationRequested(annotation);
+            }
+        }
+    }
+
+    resetAnnotationInteraction();
+    viewport()->update();
+}
+
+bool PageView::viewportToPagePoint(const QPointF &viewportPosition, bool clampToPage,
+                                   QPointF *pagePoint) const
+{
+    if (pagePoint == nullptr) {
+        return false;
+    }
+    const QRectF pageRect = pageRectInViewport();
+    const offlinepdf::protocol::PageSize page = currentPageSize();
+    if (pageRect.isEmpty() || !(page.width > 0.0) || !(page.height > 0.0)) {
+        return false;
+    }
+
+    qreal fx = (viewportPosition.x() - pageRect.left()) / pageRect.width();
+    qreal fy = (viewportPosition.y() - pageRect.top()) / pageRect.height();
+    if (!clampToPage) {
+        if (fx < 0.0 || fx > 1.0 || fy < 0.0 || fy > 1.0) {
+            return false;
+        }
+    }
+    fx = std::clamp(fx, 0.0, 1.0);
+    fy = std::clamp(fy, 0.0, 1.0);
+    *pagePoint = QPointF(fx * page.width, (1.0 - fy) * page.height);
+    return true;
+}
+
+QPointF PageView::pagePointToViewport(const QPointF &pagePoint) const
+{
+    const QRectF pageRect = pageRectInViewport();
+    const offlinepdf::protocol::PageSize page = currentPageSize();
+    if (pageRect.isEmpty() || !(page.width > 0.0) || !(page.height > 0.0)) {
+        return {};
+    }
+    const qreal fx = pagePoint.x() / page.width;
+    const qreal fy = 1.0 - pagePoint.y() / page.height;
+    return QPointF(pageRect.left() + fx * pageRect.width(),
+                   pageRect.top() + fy * pageRect.height());
+}
+
+void PageView::resetAnnotationInteraction()
+{
+    annotationDragActive_ = false;
+    annotationDragStartViewport_ = {};
+    annotationDragStartPage_ = {};
+    annotationDragCurrentPage_ = {};
+    inkPoints_.clear();
 }
 
 void PageView::updateLayout(bool resetScroll)

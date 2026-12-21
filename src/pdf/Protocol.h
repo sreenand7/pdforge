@@ -24,6 +24,16 @@ inline constexpr qsizetype kRenderedPageHeaderSize = 24;
 inline constexpr int kMaxTileCanvasDimension = 16384;
 inline constexpr qint64 kMaxTileCanvasPixels = 64LL * 1024LL * 1024LL;
 inline constexpr qsizetype kRenderedTileHeaderSize = 40;
+inline constexpr int kMaxAnnotationsPerPage = 1024;
+inline constexpr int kMaxAnnotationStrokes = 64;
+inline constexpr int kMaxAnnotationPointsPerStroke = 4096;
+inline constexpr int kMaxAnnotationTotalPoints = 16384;
+inline constexpr int kMaxAnnotationTextLength = 4096;
+inline constexpr double kMaxAnnotationCoordinate = 1.0e7;
+inline constexpr double kMaxAnnotationBorderWidth = 72.0;
+inline constexpr int kMaxAnnotationListCount = 4096;
+inline constexpr qint64 kMaxJsonInteger = 9007199254740991LL; // 2^53 - 1
+inline constexpr int kMaxSavePathLength = 4096;
 
 enum class MessageType : quint16 {
     Handshake = 1,
@@ -41,10 +51,64 @@ enum class MessageType : quint16 {
     RenderedPage = 13,
     RenderTile = 14,
     RenderedTile = 15,
+    CreateAnnotation = 16,
+    AnnotationCreated = 17,
+    ListAnnotations = 18,
+    AnnotationList = 19,
+    SaveDocument = 20,
+    DocumentSaved = 21,
 };
 
 enum class PixelFormat : quint8 {
     Bgra8888 = 1,
+};
+
+enum class AnnotationType : quint8 {
+    Highlight = 1,
+    Underline = 2,
+    Ink = 3,
+    Text = 4,
+};
+
+struct AnnotationPoint {
+    double x = 0.0;
+    double y = 0.0;
+};
+
+struct AnnotationRect {
+    double left = 0.0;
+    double bottom = 0.0;
+    double right = 0.0;
+    double top = 0.0;
+};
+
+struct AnnotationColor {
+    quint8 red = 0;
+    quint8 green = 0;
+    quint8 blue = 0;
+    quint8 alpha = 255;
+};
+
+struct Annotation {
+    int pageIndex = 0;
+    AnnotationType type = AnnotationType::Highlight;
+    AnnotationRect rect;
+    AnnotationColor color;
+    double borderWidth = 1.0;
+    QList<QList<AnnotationPoint>> strokes;
+    QString text;
+};
+
+struct DestinationSnapshot {
+    bool exists = false;
+    qint64 size = 0;
+    qint64 lastModifiedMs = 0;
+};
+
+struct SaveDocumentRequest {
+    QString destination;
+    bool overwrite = false;
+    std::optional<DestinationSnapshot> expectedDestination;
 };
 
 struct PageSize {
@@ -153,8 +217,27 @@ std::optional<QByteArray> renderedTilePayload(int pageIndex, int pageWidth, int 
 bool parseRenderedTilePayload(QByteArray payload, RenderedTile &tile,
                               QString *error = nullptr);
 
+QByteArray createAnnotationPayload(const Annotation &annotation);
+bool parseCreateAnnotationPayload(const QByteArray &payload, Annotation &annotation,
+                                  QString *error = nullptr);
+QByteArray annotationPayload(const Annotation &annotation);
+bool parseAnnotationPayload(const QByteArray &payload, Annotation &annotation,
+                            QString *error = nullptr);
+QByteArray annotationListPayload(const QList<Annotation> &annotations);
+bool parseAnnotationListPayload(const QByteArray &payload, QList<Annotation> &annotations,
+                                QString *error = nullptr);
+
+QByteArray saveDocumentPayload(const SaveDocumentRequest &request);
+bool parseSaveDocumentPayload(const QByteArray &payload, SaveDocumentRequest &request,
+                              QString *error = nullptr);
+QByteArray documentSavedPayload(const QString &path);
+bool parseDocumentSavedPayload(const QByteArray &payload, QString &path,
+                               QString *error = nullptr);
+
 } // namespace offlinepdf::protocol
 
 Q_DECLARE_METATYPE(offlinepdf::protocol::DocumentMetadata)
 Q_DECLARE_METATYPE(offlinepdf::protocol::RenderedImage)
 Q_DECLARE_METATYPE(offlinepdf::protocol::RenderedTile)
+Q_DECLARE_METATYPE(offlinepdf::protocol::Annotation)
+Q_DECLARE_METATYPE(QList<offlinepdf::protocol::Annotation>)

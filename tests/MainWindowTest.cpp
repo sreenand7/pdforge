@@ -3,10 +3,14 @@
 #include "ui/PageView.h"
 
 #include <QAction>
+#include <QApplication>
 #include <QColor>
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QImage>
+#include <QInputDialog>
 #include <QLabel>
 #include <QMenu>
 #include <QMenuBar>
@@ -14,8 +18,11 @@
 #include <QSizeF>
 #include <QSpinBox>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QToolBar>
 #include <QtTest>
+
+#include <memory>
 
 namespace {
 
@@ -45,6 +52,27 @@ bool waitForPageTiles(PageView *view)
         5000);
 }
 
+QByteArray readFileBytes(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+    return file.readAll();
+}
+
+void dragOnPageView(PageView *view, const QPoint &start, const QPoint &end)
+{
+    QTest::mousePress(view->viewport(), Qt::LeftButton, Qt::NoModifier, start);
+    for (int step = 1; step < 4; ++step) {
+        const QPoint point(
+            start.x() + (end.x() - start.x()) * step / 4,
+            start.y() + (end.y() - start.y()) * step / 4);
+        QTest::mouseMove(view->viewport(), point);
+    }
+    QTest::mouseRelease(view->viewport(), Qt::LeftButton, Qt::NoModifier, end);
+}
+
 } // namespace
 
 class MainWindowTest final : public QObject
@@ -62,6 +90,8 @@ private slots:
     void reportsRenderErrors();
     void navigatesPagesAndUpdatesStatus();
     void zoomsAndFitsPages();
+    void addsAnnotationsAndSavesAsWithoutOverwritingSource();
+    void textNoteDialogAddsAnnotationAndCancelKeepsDocumentClean();
 };
 
 void MainWindowTest::cleanup()
@@ -672,6 +702,271 @@ void MainWindowTest::zoomsAndFitsPages()
     QVERIFY(!resetZoomAction->isEnabled());
     QVERIFY(!fitWidthAction->isEnabled());
     QVERIFY(!fitPageAction->isEnabled());
+}
+
+void MainWindowTest::addsAnnotationsAndSavesAsWithoutOverwritingSource()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+
+    const QSizeF pageSize(300.0, 200.0);
+    const QString sourcePath =
+        directory.filePath(QStringLiteral("annotated source.pdf"));
+    const QByteArray originalBytes = offlinepdf::test::makePdfWithPageContents(
+        QList<QSizeF>{pageSize},
+        QList<QByteArray>{offlinepdf::test::solidPageContent(pageSize, 255, 255, 255)});
+    QVERIFY(offlinepdf::test::writePdfFixture(sourcePath, originalBytes));
+
+    MainWindow window;
+    window.show();
+
+    auto *pageView = window.findChild<PageView *>(QStringLiteral("pageView"));
+    auto *emptyState = window.findChild<QWidget *>(QStringLiteral("emptyState"));
+    auto *errorLabel = window.findChild<QLabel *>(QStringLiteral("documentErrorLabel"));
+    auto *actionOpen = window.findChild<QAction *>(QStringLiteral("actionOpen"));
+    auto *actionClose = window.findChild<QAction *>(QStringLiteral("actionClose"));
+    auto *actionSaveAs = window.findChild<QAction *>(QStringLiteral("actionSaveAs"));
+    auto *actionHighlight = window.findChild<QAction *>(QStringLiteral("actionHighlight"));
+    auto *actionUnderline = window.findChild<QAction *>(QStringLiteral("actionUnderline"));
+    auto *actionInk = window.findChild<QAction *>(QStringLiteral("actionInk"));
+    auto *actionText = window.findChild<QAction *>(QStringLiteral("actionText"));
+    auto *annotationMenu = window.findChild<QMenu *>(QStringLiteral("annotationMenu"));
+    QVERIFY(pageView != nullptr);
+    QVERIFY(emptyState != nullptr);
+    QVERIFY(errorLabel != nullptr);
+    QVERIFY(actionOpen != nullptr);
+    QVERIFY(actionClose != nullptr);
+    QVERIFY(actionSaveAs != nullptr);
+    QVERIFY(actionHighlight != nullptr);
+    QVERIFY(actionUnderline != nullptr);
+    QVERIFY(actionInk != nullptr);
+    QVERIFY(actionText != nullptr);
+    QVERIFY(annotationMenu != nullptr);
+    QVERIFY(annotationMenu->actions().contains(actionHighlight));
+    QVERIFY(annotationMenu->actions().contains(actionUnderline));
+    QVERIFY(annotationMenu->actions().contains(actionInk));
+    QVERIFY(annotationMenu->actions().contains(actionText));
+
+    QVERIFY(!actionSaveAs->isEnabled());
+    QVERIFY(!actionHighlight->isEnabled());
+    QVERIFY(!actionUnderline->isEnabled());
+    QVERIFY(!actionInk->isEnabled());
+    QVERIFY(!actionText->isEnabled());
+
+    window.openDocument(sourcePath);
+    QTRY_VERIFY_WITH_TIMEOUT(pageView->hasDocument(), 5000);
+    QVERIFY(waitForPageTiles(pageView));
+    QVERIFY(!window.hasUnsavedChanges());
+    QCOMPARE(window.windowTitle(), QStringLiteral("annotated source.pdf - PDForge"));
+    QVERIFY(actionSaveAs->isEnabled());
+    QVERIFY(actionHighlight->isEnabled());
+    QVERIFY(actionUnderline->isEnabled());
+    QVERIFY(actionInk->isEnabled());
+    QVERIFY(actionText->isEnabled());
+
+    actionHighlight->trigger();
+    QVERIFY(actionHighlight->isChecked());
+    QCOMPARE(pageView->annotationTool(), PageView::AnnotationTool::Highlight);
+    actionHighlight->trigger();
+    QVERIFY(!actionHighlight->isChecked());
+    QCOMPARE(pageView->annotationTool(), PageView::AnnotationTool::None);
+
+    actionUnderline->trigger();
+    QVERIFY(actionUnderline->isChecked());
+    QCOMPARE(pageView->annotationTool(), PageView::AnnotationTool::Underline);
+    actionInk->trigger();
+    QVERIFY(actionInk->isChecked());
+    QVERIFY(!actionUnderline->isChecked());
+    QCOMPARE(pageView->annotationTool(), PageView::AnnotationTool::Ink);
+    actionText->trigger();
+    QVERIFY(actionText->isChecked());
+    QCOMPARE(pageView->annotationTool(), PageView::AnnotationTool::Text);
+
+    actionHighlight->trigger();
+    QVERIFY(actionHighlight->isChecked());
+    QCOMPARE(pageView->annotationTool(), PageView::AnnotationTool::Highlight);
+    const QPoint center = pageView->viewport()->rect().center();
+    dragOnPageView(pageView, center + QPoint(-80, -30), center + QPoint(80, 30));
+    QTRY_VERIFY_WITH_TIMEOUT(window.hasUnsavedChanges(), 3000);
+    QCOMPARE(window.windowTitle(), QStringLiteral("annotated source.pdf* - PDForge"));
+    QVERIFY(!errorLabel->isVisible());
+    QCOMPARE(readFileBytes(sourcePath), originalBytes);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !pageView->isRendering() && pageView->cachedTileCount() > 0, 5000);
+
+    window.saveDocumentAs(sourcePath, true);
+    QTRY_VERIFY_WITH_TIMEOUT(errorLabel->isVisible(), 3000);
+    QVERIFY(errorLabel->text().contains(QStringLiteral("Could not save the document")));
+    QVERIFY(errorLabel->text().contains(QStringLiteral("different file")));
+    QVERIFY(window.hasUnsavedChanges());
+    QCOMPARE(window.windowTitle(), QStringLiteral("annotated source.pdf* - PDForge"));
+    QVERIFY(pageView->hasDocument());
+    QVERIFY(actionOpen->isEnabled());
+    QVERIFY(actionClose->isEnabled());
+    QVERIFY(actionSaveAs->isEnabled());
+    QCOMPARE(readFileBytes(sourcePath), originalBytes);
+
+    const QString existingPath = directory.filePath(QStringLiteral("existing.pdf"));
+    const QByteArray existingBytes("existing file contents");
+    QVERIFY(offlinepdf::test::writePdfFixture(existingPath, existingBytes));
+    window.saveDocumentAs(existingPath, false);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        errorLabel->isVisible()
+            && errorLabel->text().contains(QStringLiteral("already exists")),
+        3000);
+    QCOMPARE(readFileBytes(existingPath), existingBytes);
+    QVERIFY(window.hasUnsavedChanges());
+    QVERIFY(pageView->hasDocument());
+    QCOMPARE(readFileBytes(sourcePath), originalBytes);
+
+    const QString missingPath =
+        directory.filePath(QStringLiteral("missing folder/out.pdf"));
+    window.saveDocumentAs(missingPath, false);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        errorLabel->isVisible()
+            && errorLabel->text().contains(QStringLiteral("could not be written")),
+        3000);
+    QVERIFY(window.hasUnsavedChanges());
+    QVERIFY(pageView->hasDocument());
+    QVERIFY(!QFileInfo::exists(missingPath));
+    QCOMPARE(readFileBytes(sourcePath), originalBytes);
+
+    const QString savedPath =
+        directory.filePath(QStringLiteral("saved annotated.pdf"));
+    window.saveDocumentAs(savedPath, false);
+    QTRY_VERIFY_WITH_TIMEOUT(!window.hasUnsavedChanges(), 5000);
+    QCOMPARE(window.windowTitle(), QStringLiteral("annotated source.pdf - PDForge"));
+    QVERIFY(!errorLabel->isVisible());
+    QVERIFY(QFileInfo(savedPath).isFile());
+    const QByteArray savedBytes = readFileBytes(savedPath);
+    QVERIFY(!savedBytes.isEmpty());
+    QVERIFY(savedBytes != originalBytes);
+    QCOMPARE(readFileBytes(sourcePath), originalBytes);
+    QVERIFY(actionSaveAs->isEnabled());
+
+    window.closeDocument();
+    QTRY_VERIFY_WITH_TIMEOUT(emptyState->isVisible(), 5000);
+    window.openDocument(savedPath);
+    QTRY_VERIFY_WITH_TIMEOUT(pageView->hasDocument(), 5000);
+    QVERIFY(waitForPageTiles(pageView));
+    QVERIFY(!errorLabel->isVisible());
+    QCOMPARE(window.windowTitle(), QStringLiteral("saved annotated.pdf - PDForge"));
+    QVERIFY(!window.hasUnsavedChanges());
+    QTRY_VERIFY_WITH_TIMEOUT(
+        [&]() {
+            const QColor color = viewportCenterColor(pageView);
+            return color.red() > 200 && color.green() > 200 && color.blue() < 220;
+        }(),
+        3000);
+
+    window.closeDocument();
+    QTRY_VERIFY_WITH_TIMEOUT(emptyState->isVisible(), 5000);
+}
+
+void MainWindowTest::textNoteDialogAddsAnnotationAndCancelKeepsDocumentClean()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+
+    const QSizeF pageSize(300.0, 200.0);
+    const QString sourcePath = directory.filePath(QStringLiteral("text note source.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(
+        sourcePath,
+        offlinepdf::test::makePdfWithPageContents(
+            QList<QSizeF>{pageSize},
+            QList<QByteArray>{
+                offlinepdf::test::solidPageContent(pageSize, 255, 255, 255)})));
+
+    MainWindow window;
+    window.show();
+    auto *pageView = window.findChild<PageView *>(QStringLiteral("pageView"));
+    auto *emptyState = window.findChild<QWidget *>(QStringLiteral("emptyState"));
+    auto *errorLabel = window.findChild<QLabel *>(QStringLiteral("documentErrorLabel"));
+    auto *actionText = window.findChild<QAction *>(QStringLiteral("actionText"));
+    QVERIFY(pageView != nullptr);
+    QVERIFY(emptyState != nullptr);
+    QVERIFY(errorLabel != nullptr);
+    QVERIFY(actionText != nullptr);
+
+    window.openDocument(sourcePath);
+    QTRY_VERIFY_WITH_TIMEOUT(pageView->hasDocument(), 5000);
+    QVERIFY(waitForPageTiles(pageView));
+
+    actionText->trigger();
+    QVERIFY(actionText->isChecked());
+    QCOMPARE(pageView->annotationTool(), PageView::AnnotationTool::Text);
+
+    bool sawDialog = false;
+    const auto scheduleDialog = [&](bool accept, const QString &text) {
+        sawDialog = false;
+        auto *timer = new QTimer(&window);
+        timer->setInterval(10);
+        auto attempts = std::make_shared<int>(0);
+        QObject::connect(timer, &QTimer::timeout, &window,
+                         [timer, accept, text, &sawDialog, attempts]() {
+                             QInputDialog *dialog = qobject_cast<QInputDialog *>(
+                                 QApplication::activeModalWidget());
+                             if (dialog == nullptr) {
+                                 for (QWidget *widget : QApplication::topLevelWidgets()) {
+                                     auto *candidate = qobject_cast<QInputDialog *>(widget);
+                                     if (candidate != nullptr && candidate->isVisible()) {
+                                         dialog = candidate;
+                                         break;
+                                     }
+                                 }
+                             }
+                             if (dialog == nullptr) {
+                                 if (++(*attempts) > 300) {
+                                     timer->stop();
+                                     timer->deleteLater();
+                                 }
+                                 return;
+                             }
+                             sawDialog = true;
+                             timer->stop();
+                             timer->deleteLater();
+                             if (accept) {
+                                 dialog->setTextValue(text);
+                                 dialog->accept();
+                             } else {
+                                 dialog->reject();
+                             }
+                         });
+        QTimer::singleShot(3000, &window, []() {
+            if (auto *dialog =
+                    qobject_cast<QInputDialog *>(QApplication::activeModalWidget())) {
+                dialog->reject();
+            }
+        });
+        timer->start();
+    };
+
+    const QPoint center = pageView->viewport()->rect().center();
+    scheduleDialog(false, QString());
+    QTest::mouseClick(pageView->viewport(), Qt::LeftButton, Qt::NoModifier, center);
+    QVERIFY(sawDialog);
+    QTest::qWait(100);
+    QVERIFY(!window.hasUnsavedChanges());
+    QVERIFY(!errorLabel->isVisible());
+    QVERIFY(pageView->hasDocument());
+
+    scheduleDialog(true, QStringLiteral("Remember this note"));
+    QTest::mouseClick(pageView->viewport(), Qt::LeftButton, Qt::NoModifier, center);
+    QVERIFY(sawDialog);
+    QTRY_VERIFY_WITH_TIMEOUT(window.hasUnsavedChanges(), 3000);
+    QCOMPARE(window.windowTitle(), QStringLiteral("text note source.pdf* - PDForge"));
+    QVERIFY(!errorLabel->isVisible());
+    QVERIFY(pageView->hasDocument());
+
+    const QString savedPath = directory.filePath(QStringLiteral("text note saved.pdf"));
+    window.saveDocumentAs(savedPath, false);
+    QTRY_VERIFY_WITH_TIMEOUT(!window.hasUnsavedChanges(), 5000);
+    QVERIFY(QFileInfo(savedPath).isFile());
+    QVERIFY(!readFileBytes(savedPath).isEmpty());
+    QVERIFY(!errorLabel->isVisible());
+
+    window.closeDocument();
+    QTRY_VERIFY_WITH_TIMEOUT(emptyState->isVisible(), 5000);
 }
 
 QTEST_MAIN(MainWindowTest)

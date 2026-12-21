@@ -59,13 +59,21 @@ Phase 1 is complete. Build, test, run, and network-disabled verification instruc
 ## Phase 4: Annotations
 
 - [ ] Highlight, underline, and strikethrough.
+  - [x] Highlight and underline drag-area annotations saved in PDF.
+  - [ ] Strikethrough and glyph-level text selection for underline/highlight.
 - [ ] Notes and comments.
+  - [x] Sticky-note text annotations entered through a dialog.
+  - [ ] Comment threads and sidebar.
 - [ ] Freehand drawing, shapes, and text boxes.
+  - [x] Freehand Ink drawing using mouse input.
+  - [ ] Shapes and text boxes.
 - [ ] Select, move, resize, and delete annotations.
 - [ ] Annotation properties and sidebar.
 - [ ] Undo and redo.
-- [ ] Save, Save As, reopen, and conflict detection.
-- [ ] Independent validation of saved output.
+- [x] Save As, reopen, source preservation, and destination/source conflict detection.
+- [ ] Independent validation of saved output (current validation reopens with PDFium and checks page count, dimensions, and annotation retention).
+
+Phase 4 is in progress: Highlight, Underline, Freehand Ink, and Text notes can be created, persisted inside saved PDFs, listed from worker state, and reopened. The remaining Phase 4 items stay unchecked.
 
 **Exit criteria:** annotations survive close and reopen and remain aligned across zoom, rotation, and display scaling.
 

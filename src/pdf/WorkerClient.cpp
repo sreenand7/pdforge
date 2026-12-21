@@ -47,6 +47,9 @@ WorkerClient::WorkerClient(const QString &workerProgram, int requestTimeoutMs, Q
     qRegisterMetaType<protocol::DocumentMetadata>("offlinepdf::protocol::DocumentMetadata");
     qRegisterMetaType<protocol::RenderedImage>("offlinepdf::protocol::RenderedImage");
     qRegisterMetaType<protocol::RenderedTile>("offlinepdf::protocol::RenderedTile");
+    qRegisterMetaType<protocol::Annotation>("offlinepdf::protocol::Annotation");
+    qRegisterMetaType<QList<protocol::Annotation>>(
+        "QList<offlinepdf::protocol::Annotation>");
     handshakeTimer_.setSingleShot(true);
     shutdownTimer_.setSingleShot(true);
     requestTimer_.setSingleShot(true);
@@ -91,6 +94,9 @@ bool WorkerClient::start()
     pendingCloseRequests_.clear();
     pendingRenderRequests_.clear();
     pendingTileRequests_.clear();
+    pendingCreateAnnotationRequests_.clear();
+    pendingListAnnotationRequests_.clear();
+    pendingSaveRequests_.clear();
     requestTimer_.stop();
     nextRequestId_ = 1;
     handshakeRequestId_ = 0;
@@ -203,6 +209,59 @@ quint64 WorkerClient::renderTile(const protocol::RenderTileRequest &request)
             protocol::kVersion, protocol::MessageType::RenderTile, requestId,
             protocol::renderTilePayload(request)})) {
         pendingTileRequests_.remove(requestId);
+        return 0;
+    }
+    armRequestTimer();
+    return requestId;
+}
+
+quint64 WorkerClient::createAnnotation(const protocol::Annotation &annotation)
+{
+    if (state_ != State::Ready || process_ == nullptr) {
+        return 0;
+    }
+
+    const quint64 requestId = nextRequestId_++;
+    pendingCreateAnnotationRequests_.insert(requestId);
+    if (!writeFrame(protocol::Frame{
+            protocol::kVersion, protocol::MessageType::CreateAnnotation, requestId,
+            protocol::createAnnotationPayload(annotation)})) {
+        pendingCreateAnnotationRequests_.remove(requestId);
+        return 0;
+    }
+    armRequestTimer();
+    return requestId;
+}
+
+quint64 WorkerClient::listAnnotations()
+{
+    if (state_ != State::Ready || process_ == nullptr) {
+        return 0;
+    }
+
+    const quint64 requestId = nextRequestId_++;
+    pendingListAnnotationRequests_.insert(requestId);
+    if (!writeFrame(protocol::Frame{
+            protocol::kVersion, protocol::MessageType::ListAnnotations, requestId, {}})) {
+        pendingListAnnotationRequests_.remove(requestId);
+        return 0;
+    }
+    armRequestTimer();
+    return requestId;
+}
+
+quint64 WorkerClient::saveDocument(const protocol::SaveDocumentRequest &request)
+{
+    if (state_ != State::Ready || process_ == nullptr) {
+        return 0;
+    }
+
+    const quint64 requestId = nextRequestId_++;
+    pendingSaveRequests_.insert(requestId);
+    if (!writeFrame(protocol::Frame{
+            protocol::kVersion, protocol::MessageType::SaveDocument, requestId,
+            protocol::saveDocumentPayload(request)})) {
+        pendingSaveRequests_.remove(requestId);
         return 0;
     }
     armRequestTimer();
@@ -410,6 +469,56 @@ void WorkerClient::handleFrame(protocol::Frame frame)
         emit tileRendered(frame.requestId, std::move(tile));
         return;
     }
+    case protocol::MessageType::AnnotationCreated: {
+        if (state_ != State::Ready
+            || !pendingCreateAnnotationRequests_.remove(frame.requestId)) {
+            fail(QStringLiteral("Unexpected annotation response from worker"));
+            return;
+        }
+        requestCompleted();
+
+        protocol::Annotation annotation;
+        QString error;
+        if (!protocol::parseAnnotationPayload(frame.payload, annotation, &error)) {
+            fail(QStringLiteral("Invalid annotation response: %1").arg(error));
+            return;
+        }
+        emit annotationCreated(frame.requestId, annotation);
+        return;
+    }
+    case protocol::MessageType::AnnotationList: {
+        if (state_ != State::Ready
+            || !pendingListAnnotationRequests_.remove(frame.requestId)) {
+            fail(QStringLiteral("Unexpected annotation list response from worker"));
+            return;
+        }
+        requestCompleted();
+
+        QList<protocol::Annotation> annotations;
+        QString error;
+        if (!protocol::parseAnnotationListPayload(frame.payload, annotations, &error)) {
+            fail(QStringLiteral("Invalid annotation list: %1").arg(error));
+            return;
+        }
+        emit annotationsListed(frame.requestId, annotations);
+        return;
+    }
+    case protocol::MessageType::DocumentSaved: {
+        if (state_ != State::Ready || !pendingSaveRequests_.remove(frame.requestId)) {
+            fail(QStringLiteral("Unexpected document save response from worker"));
+            return;
+        }
+        requestCompleted();
+
+        QString path;
+        QString error;
+        if (!protocol::parseDocumentSavedPayload(frame.payload, path, &error)) {
+            fail(QStringLiteral("Invalid document save response: %1").arg(error));
+            return;
+        }
+        emit documentSaved(frame.requestId, path);
+        return;
+    }
     case protocol::MessageType::Error: {
         QString code = QStringLiteral("unknown");
         QString message = QStringLiteral("Worker reported an error");
@@ -419,7 +528,13 @@ void WorkerClient::handleFrame(protocol::Frame frame)
             const bool wasClose = pendingCloseRequests_.remove(frame.requestId);
             const bool wasRender = pendingRenderRequests_.remove(frame.requestId);
             const bool wasTile = pendingTileRequests_.remove(frame.requestId);
-            if (wasOpen || wasClose || wasRender || wasTile) {
+            const bool wasCreateAnnotation =
+                pendingCreateAnnotationRequests_.remove(frame.requestId);
+            const bool wasListAnnotations =
+                pendingListAnnotationRequests_.remove(frame.requestId);
+            const bool wasSave = pendingSaveRequests_.remove(frame.requestId);
+            if (wasOpen || wasClose || wasRender || wasTile || wasCreateAnnotation
+                || wasListAnnotations || wasSave) {
                 requestCompleted();
             }
             if (wasOpen || wasClose) {
@@ -434,10 +549,21 @@ void WorkerClient::handleFrame(protocol::Frame frame)
                 emit tileError(frame.requestId, code, message);
                 return;
             }
+            if (wasCreateAnnotation || wasListAnnotations) {
+                emit annotationError(frame.requestId, code, message);
+                return;
+            }
+            if (wasSave) {
+                emit saveError(frame.requestId, code, message);
+                return;
+            }
         }
         if (state_ == State::Stopping
             && (pendingRenderRequests_.remove(frame.requestId)
-                || pendingTileRequests_.remove(frame.requestId))) {
+                || pendingTileRequests_.remove(frame.requestId)
+                || pendingCreateAnnotationRequests_.remove(frame.requestId)
+                || pendingListAnnotationRequests_.remove(frame.requestId)
+                || pendingSaveRequests_.remove(frame.requestId))) {
             return;
         }
         fail(QStringLiteral("Worker error (%1): %2").arg(code, message));
@@ -521,6 +647,9 @@ void WorkerClient::fail(const QString &message)
     pendingCloseRequests_.clear();
     pendingRenderRequests_.clear();
     pendingTileRequests_.clear();
+    pendingCreateAnnotationRequests_.clear();
+    pendingListAnnotationRequests_.clear();
+    pendingSaveRequests_.clear();
     emit errorOccurred(message);
     state_ = State::Aborting;
 
@@ -584,7 +713,9 @@ bool WorkerClient::hasPendingRequests() const
 {
     return !pendingPings_.isEmpty() || !pendingOpenRequests_.isEmpty()
         || !pendingCloseRequests_.isEmpty() || !pendingRenderRequests_.isEmpty()
-        || !pendingTileRequests_.isEmpty();
+        || !pendingTileRequests_.isEmpty()
+        || !pendingCreateAnnotationRequests_.isEmpty()
+        || !pendingListAnnotationRequests_.isEmpty() || !pendingSaveRequests_.isEmpty();
 }
 
 void WorkerClient::cleanupProcess()
@@ -597,6 +728,9 @@ void WorkerClient::cleanupProcess()
     pendingCloseRequests_.clear();
     pendingRenderRequests_.clear();
     pendingTileRequests_.clear();
+    pendingCreateAnnotationRequests_.clear();
+    pendingListAnnotationRequests_.clear();
+    pendingSaveRequests_.clear();
 
     if (process_ != nullptr) {
         process_->disconnect(this);

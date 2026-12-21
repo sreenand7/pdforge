@@ -318,6 +318,107 @@ int main(int argc, char *argv[])
             });
             return;
         }
+        case MessageType::CreateAnnotation: {
+            if (!handshakeComplete) {
+                sendError(frame.requestId, QStringLiteral("handshake_required"),
+                          QStringLiteral("Handshake is required before other requests"));
+                return;
+            }
+            if (!document.isOpen()) {
+                sendError(frame.requestId, QStringLiteral("no_document_open"),
+                          QStringLiteral("No document is open."));
+                return;
+            }
+
+            offlinepdf::protocol::Annotation annotation;
+            QString parseError;
+            if (!offlinepdf::protocol::parseCreateAnnotationPayload(frame.payload, annotation,
+                                                                   &parseError)) {
+                sendError(frame.requestId, QStringLiteral("invalid_payload"), parseError);
+                return;
+            }
+
+            QByteArray annotationPayload;
+            QString errorCode;
+            QString errorMessage;
+            if (!document.createAnnotation(annotation, &annotationPayload, &errorCode,
+                                           &errorMessage)) {
+                sendError(frame.requestId, errorCode, errorMessage);
+                return;
+            }
+
+            sendFrame(Frame{
+                offlinepdf::protocol::kVersion,
+                MessageType::AnnotationCreated,
+                frame.requestId,
+                annotationPayload,
+            });
+            return;
+        }
+        case MessageType::ListAnnotations: {
+            if (!handshakeComplete) {
+                sendError(frame.requestId, QStringLiteral("handshake_required"),
+                          QStringLiteral("Handshake is required before other requests"));
+                return;
+            }
+            if (!document.isOpen()) {
+                sendError(frame.requestId, QStringLiteral("no_document_open"),
+                          QStringLiteral("No document is open."));
+                return;
+            }
+
+            QByteArray listPayload;
+            QString errorCode;
+            QString errorMessage;
+            if (!document.listAnnotations(&listPayload, &errorCode, &errorMessage)) {
+                sendError(frame.requestId, errorCode, errorMessage);
+                return;
+            }
+
+            sendFrame(Frame{
+                offlinepdf::protocol::kVersion,
+                MessageType::AnnotationList,
+                frame.requestId,
+                listPayload,
+            });
+            return;
+        }
+        case MessageType::SaveDocument: {
+            if (!handshakeComplete) {
+                sendError(frame.requestId, QStringLiteral("handshake_required"),
+                          QStringLiteral("Handshake is required before other requests"));
+                return;
+            }
+            if (!document.isOpen()) {
+                sendError(frame.requestId, QStringLiteral("no_document_open"),
+                          QStringLiteral("No document is open."));
+                return;
+            }
+
+            offlinepdf::protocol::SaveDocumentRequest request;
+            QString parseError;
+            if (!offlinepdf::protocol::parseSaveDocumentPayload(frame.payload, request,
+                                                                &parseError)) {
+                sendError(frame.requestId, QStringLiteral("invalid_payload"), parseError);
+                return;
+            }
+
+            QString savedPath;
+            QString errorCode;
+            QString errorMessage;
+            if (!document.saveDocument(request, &savedPath, &errorCode, &errorMessage)) {
+                sendError(frame.requestId, errorCode, errorMessage);
+                return;
+            }
+
+            sendFrame(Frame{
+                offlinepdf::protocol::kVersion,
+                MessageType::DocumentSaved,
+                frame.requestId,
+                offlinepdf::protocol::documentSavedPayload(savedPath),
+            });
+            return;
+        }
         case MessageType::Shutdown:
             if (!handshakeComplete) {
                 sendError(frame.requestId, QStringLiteral("handshake_required"),

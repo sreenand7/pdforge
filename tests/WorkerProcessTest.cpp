@@ -4,6 +4,8 @@
 #include <QCoreApplication>
 #include <QDeadlineTimer>
 #include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonObject>
 #include <QProcess>
 #include <QSizeF>
@@ -12,6 +14,9 @@
 #include <QtTest>
 
 #include <array>
+#include <cmath>
+#include <sys/stat.h>
+#include <unistd.h>
 
 using offlinepdf::protocol::Frame;
 using offlinepdf::protocol::FrameReader;
@@ -147,6 +152,145 @@ Frame renderTileRequest(quint64 requestId,
     };
 }
 
+Frame createAnnotationRequest(quint64 requestId,
+                              const offlinepdf::protocol::Annotation &annotation)
+{
+    return Frame{
+        offlinepdf::protocol::kVersion,
+        MessageType::CreateAnnotation,
+        requestId,
+        offlinepdf::protocol::createAnnotationPayload(annotation),
+    };
+}
+
+Frame listAnnotationsRequest(quint64 requestId)
+{
+    return Frame{
+        offlinepdf::protocol::kVersion,
+        MessageType::ListAnnotations,
+        requestId,
+        {},
+    };
+}
+
+Frame saveDocumentRequest(quint64 requestId,
+                          const offlinepdf::protocol::SaveDocumentRequest &request)
+{
+    return Frame{
+        offlinepdf::protocol::kVersion,
+        MessageType::SaveDocument,
+        requestId,
+        offlinepdf::protocol::saveDocumentPayload(request),
+    };
+}
+
+bool expectFrame(QProcess &process, FrameReader &reader, const Frame &request,
+                 MessageType expectedType, Frame &response)
+{
+    return sendFrame(process, request)
+        && readFrame(process, reader, response)
+        && response.type == expectedType
+        && response.requestId == request.requestId;
+}
+
+bool requestAnnotationList(QProcess &process, FrameReader &reader, quint64 requestId,
+                           QList<offlinepdf::protocol::Annotation> &annotations)
+{
+    Frame response;
+    if (!expectFrame(process, reader, listAnnotationsRequest(requestId),
+                     MessageType::AnnotationList, response)) {
+        return false;
+    }
+    QString error;
+    return offlinepdf::protocol::parseAnnotationListPayload(response.payload, annotations,
+                                                            &error);
+}
+
+bool requestSave(QProcess &process, FrameReader &reader, quint64 requestId,
+                 const offlinepdf::protocol::SaveDocumentRequest &request, QString &path)
+{
+    Frame response;
+    if (!expectFrame(process, reader, saveDocumentRequest(requestId, request),
+                     MessageType::DocumentSaved, response)) {
+        return false;
+    }
+    QString error;
+    return offlinepdf::protocol::parseDocumentSavedPayload(response.payload, path, &error);
+}
+
+bool requestRenderedPage(QProcess &process, FrameReader &reader, quint64 requestId,
+                         int pageIndex, int width, int height,
+                         offlinepdf::protocol::RenderedImage &image)
+{
+    Frame response;
+    if (!expectFrame(process, reader, renderPageRequest(requestId, pageIndex, width, height),
+                     MessageType::RenderedPage, response)) {
+        return false;
+    }
+    QString error;
+    return offlinepdf::protocol::parseRenderedPagePayload(std::move(response.payload), image,
+                                                          &error);
+}
+
+QByteArray readFileBytes(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+    return file.readAll();
+}
+
+QStringList saveTempFiles(const QString &directory)
+{
+    return QDir(directory).entryList(
+        QStringList{QStringLiteral(".pdforge-save-*")},
+        QDir::Files | QDir::Hidden | QDir::System);
+}
+
+offlinepdf::protocol::AnnotationRect annotationRect(double left, double bottom, double right,
+                                                    double top)
+{
+    return offlinepdf::protocol::AnnotationRect{left, bottom, right, top};
+}
+
+offlinepdf::protocol::AnnotationColor annotationColor(quint8 red, quint8 green, quint8 blue,
+                                                      quint8 alpha)
+{
+    return offlinepdf::protocol::AnnotationColor{red, green, blue, alpha};
+}
+
+#define VERIFY_NEAR(actual, expected, tolerance) \
+    QVERIFY2(std::abs((actual) - (expected)) <= (tolerance), \
+             qPrintable(QStringLiteral("%1 vs %2").arg(actual).arg(expected)))
+
+void verifyAnnotationsMatch(const offlinepdf::protocol::Annotation &actual,
+                            const offlinepdf::protocol::Annotation &expected)
+{
+    QCOMPARE(actual.pageIndex, expected.pageIndex);
+    QCOMPARE(actual.type, expected.type);
+    VERIFY_NEAR(actual.rect.left, expected.rect.left, 1.0e-3);
+    VERIFY_NEAR(actual.rect.bottom, expected.rect.bottom, 1.0e-3);
+    VERIFY_NEAR(actual.rect.right, expected.rect.right, 1.0e-3);
+    VERIFY_NEAR(actual.rect.top, expected.rect.top, 1.0e-3);
+    QCOMPARE(actual.color.red, expected.color.red);
+    QCOMPARE(actual.color.green, expected.color.green);
+    QCOMPARE(actual.color.blue, expected.color.blue);
+    QCOMPARE(actual.color.alpha, expected.color.alpha);
+    VERIFY_NEAR(actual.borderWidth, expected.borderWidth, 1.0e-4);
+    QCOMPARE(actual.text, expected.text);
+    QCOMPARE(actual.strokes.size(), expected.strokes.size());
+    for (qsizetype strokeIndex = 0; strokeIndex < expected.strokes.size(); ++strokeIndex) {
+        const auto &actualStroke = actual.strokes.at(strokeIndex);
+        const auto &expectedStroke = expected.strokes.at(strokeIndex);
+        QCOMPARE(actualStroke.size(), expectedStroke.size());
+        for (qsizetype pointIndex = 0; pointIndex < expectedStroke.size(); ++pointIndex) {
+            VERIFY_NEAR(actualStroke.at(pointIndex).x, expectedStroke.at(pointIndex).x, 1.0e-3);
+            VERIFY_NEAR(actualStroke.at(pointIndex).y, expectedStroke.at(pointIndex).y, 1.0e-3);
+        }
+    }
+}
+
 void verifyPixel(const offlinepdf::protocol::RenderedImage &image, int x, int y,
                  int red, int green, int blue)
 {
@@ -190,6 +334,11 @@ private slots:
     void rejectsInvalidRenderRequestsAndResourceLimits();
     void rejectsInvalidTileRequestsAndResourceLimits();
     void closesWhileRenderingPending();
+    void createsListsAndPersistsAnnotationsAcrossSaveAndReopen();
+    void listsExternalAnnotationsAndPreservesUnsupportedOnSave();
+    void rejectsInvalidAnnotationAndSaveRequests();
+    void saveFailuresPreserveSourceDocumentAndCleanUp();
+    void enforcesAnnotationLimits();
 };
 
 void WorkerProcessTest::handshakePingAndShutdown()
@@ -870,6 +1019,612 @@ void WorkerProcessTest::closesWhileRenderingPending()
     QVERIFY(process.waitForFinished(3000));
     QCOMPARE(process.exitStatus(), QProcess::NormalExit);
     QCOMPARE(process.exitCode(), 0);
+}
+
+void WorkerProcessTest::createsListsAndPersistsAnnotationsAcrossSaveAndReopen()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QSizeF page0Size(200.0, 100.0);
+    const QSizeF page1Size(300.0, 200.0);
+    const QString sourcePath = directory.filePath(QStringLiteral("source annotations.pdf"));
+    const QByteArray originalPdf = offlinepdf::test::makePdfWithPageContents(
+        QList<QSizeF>{page0Size, page1Size},
+        QList<QByteArray>{offlinepdf::test::solidPageContent(page0Size, 255, 255, 255),
+                          offlinepdf::test::solidPageContent(page1Size, 255, 255, 255)});
+    QVERIFY(offlinepdf::test::writePdfFixture(sourcePath, originalPdf));
+
+    QProcess process;
+    QVERIFY(startWorker(process));
+    FrameReader reader;
+    QVERIFY(performHandshake(process, reader));
+    Frame response;
+
+    QVERIFY(expectFrame(process, reader, openDocumentRequest(200, sourcePath),
+                        MessageType::DocumentMetadata, response));
+    QList<offlinepdf::protocol::Annotation> listed;
+    QVERIFY(requestAnnotationList(process, reader, 201, listed));
+    QVERIFY(listed.isEmpty());
+
+    QList<offlinepdf::protocol::Annotation> expected;
+
+    offlinepdf::protocol::Annotation highlight;
+    highlight.pageIndex = 0;
+    highlight.type = offlinepdf::protocol::AnnotationType::Highlight;
+    highlight.rect = annotationRect(10.0, 20.0, 90.0, 50.0);
+    highlight.color = annotationColor(255, 235, 59, 128);
+    highlight.borderWidth = 1.0;
+    expected.append(highlight);
+
+    offlinepdf::protocol::Annotation underline;
+    underline.pageIndex = 0;
+    underline.type = offlinepdf::protocol::AnnotationType::Underline;
+    underline.rect = annotationRect(10.0, 60.0, 120.0, 80.0);
+    underline.color = annotationColor(220, 38, 38, 255);
+    underline.borderWidth = 1.0;
+    expected.append(underline);
+
+    offlinepdf::protocol::Annotation ink;
+    ink.pageIndex = 1;
+    ink.type = offlinepdf::protocol::AnnotationType::Ink;
+    ink.rect = annotationRect(29.0, 29.0, 131.0, 91.0);
+    ink.color = annotationColor(30, 64, 175, 255);
+    ink.borderWidth = 2.0;
+    ink.strokes = {
+        {offlinepdf::protocol::AnnotationPoint{30.0, 40.0},
+         offlinepdf::protocol::AnnotationPoint{80.0, 70.0},
+         offlinepdf::protocol::AnnotationPoint{130.0, 30.0}},
+        {offlinepdf::protocol::AnnotationPoint{40.0, 50.0},
+         offlinepdf::protocol::AnnotationPoint{60.0, 90.0}},
+    };
+    expected.append(ink);
+
+    offlinepdf::protocol::Annotation text;
+    text.pageIndex = 1;
+    text.type = offlinepdf::protocol::AnnotationType::Text;
+    text.rect = annotationRect(150.0, 120.0, 170.0, 140.0);
+    text.color = annotationColor(255, 220, 0, 255);
+    text.borderWidth = 1.0;
+    text.text = QStringLiteral("Review\nthis section \u2713");
+    expected.append(text);
+
+    quint64 requestId = 202;
+    for (const offlinepdf::protocol::Annotation &annotation : expected) {
+        QVERIFY(expectFrame(process, reader, createAnnotationRequest(requestId, annotation),
+                            MessageType::AnnotationCreated, response));
+        offlinepdf::protocol::Annotation created;
+        QString error;
+        QVERIFY(offlinepdf::protocol::parseAnnotationPayload(response.payload, created, &error));
+        verifyAnnotationsMatch(created, annotation);
+        ++requestId;
+    }
+
+    QVERIFY(requestAnnotationList(process, reader, requestId++, listed));
+    QCOMPARE(listed.size(), expected.size());
+    for (qsizetype index = 0; index < expected.size(); ++index) {
+        verifyAnnotationsMatch(listed.at(index), expected.at(index));
+    }
+
+    offlinepdf::protocol::RenderedImage rendered;
+    QVERIFY(requestRenderedPage(process, reader, requestId++, 0, 200, 100, rendered));
+    const auto pixel = [&rendered](int x, int y) {
+        const qsizetype offset = static_cast<qsizetype>(y) * rendered.stride + x * 4;
+        return std::array<int, 4>{
+            static_cast<quint8>(rendered.pixels.at(offset + 2)),
+            static_cast<quint8>(rendered.pixels.at(offset + 1)),
+            static_cast<quint8>(rendered.pixels.at(offset)),
+            static_cast<quint8>(rendered.pixels.at(offset + 3)),
+        };
+    };
+    const auto background = pixel(150, 65);
+    QCOMPARE(background[0], 255);
+    QCOMPARE(background[1], 255);
+    QCOMPARE(background[2], 255);
+    QCOMPARE(background[3], 255);
+    const auto highlighted = pixel(50, 65);
+    QVERIFY2(highlighted[0] > 220 && highlighted[1] > 220 && highlighted[2] < 200,
+             qPrintable(QStringLiteral("pixel %1,%2,%3,%4")
+                            .arg(highlighted[0])
+                            .arg(highlighted[1])
+                            .arg(highlighted[2])
+                            .arg(highlighted[3])));
+
+    const QString savedPath = directory.filePath(QStringLiteral("saved annotations.pdf"));
+    offlinepdf::protocol::SaveDocumentRequest saveRequest;
+    saveRequest.destination = savedPath;
+    saveRequest.expectedDestination =
+        offlinepdf::protocol::DestinationSnapshot{false, 0, 0};
+    QString reportedPath;
+    QVERIFY(requestSave(process, reader, requestId++, saveRequest, reportedPath));
+    QCOMPARE(reportedPath, QDir::cleanPath(QFileInfo(savedPath).absoluteFilePath()));
+    QVERIFY(QFileInfo(savedPath).isFile());
+    QVERIFY(QFileInfo(savedPath).size() > 0);
+    QCOMPARE(readFileBytes(sourcePath), originalPdf);
+    QVERIFY(saveTempFiles(directory.path()).isEmpty());
+
+    QVERIFY(expectFrame(process, reader,
+                        Frame{offlinepdf::protocol::kVersion, MessageType::CloseDocument,
+                              requestId++, {}},
+                        MessageType::DocumentClosed, response));
+    QVERIFY(expectFrame(process, reader, openDocumentRequest(requestId++, sourcePath),
+                        MessageType::DocumentMetadata, response));
+    QVERIFY(requestAnnotationList(process, reader, requestId++, listed));
+    QVERIFY(listed.isEmpty());
+    QVERIFY(expectFrame(process, reader,
+                        Frame{offlinepdf::protocol::kVersion, MessageType::CloseDocument,
+                              requestId++, {}},
+                        MessageType::DocumentClosed, response));
+
+    QVERIFY(expectFrame(process, reader, openDocumentRequest(requestId++, savedPath),
+                        MessageType::DocumentMetadata, response));
+    QVERIFY(requestAnnotationList(process, reader, requestId++, listed));
+    QCOMPARE(listed.size(), expected.size());
+    for (qsizetype index = 0; index < expected.size(); ++index) {
+        verifyAnnotationsMatch(listed.at(index), expected.at(index));
+    }
+
+    QVERIFY(requestRenderedPage(process, reader, requestId++, 0, 200, 100, rendered));
+    const auto reopenedHighlight = pixel(50, 65);
+    QVERIFY2(reopenedHighlight[0] > 220 && reopenedHighlight[1] > 220
+                 && reopenedHighlight[2] < 200,
+             qPrintable(QStringLiteral("pixel %1,%2,%3,%4")
+                            .arg(reopenedHighlight[0])
+                            .arg(reopenedHighlight[1])
+                            .arg(reopenedHighlight[2])
+                            .arg(reopenedHighlight[3])));
+
+    const QString secondSavedPath = directory.filePath(QStringLiteral("saved again.pdf"));
+    saveRequest.destination = secondSavedPath;
+    saveRequest.expectedDestination =
+        offlinepdf::protocol::DestinationSnapshot{false, 0, 0};
+    QVERIFY(requestSave(process, reader, requestId++, saveRequest, reportedPath));
+    QCOMPARE(readFileBytes(sourcePath), originalPdf);
+    QVERIFY(saveTempFiles(directory.path()).isEmpty());
+
+    QVERIFY(expectFrame(process, reader,
+                        Frame{offlinepdf::protocol::kVersion, MessageType::CloseDocument,
+                              requestId++, {}},
+                        MessageType::DocumentClosed, response));
+    QVERIFY(expectFrame(process, reader, openDocumentRequest(requestId++, secondSavedPath),
+                        MessageType::DocumentMetadata, response));
+    QVERIFY(requestAnnotationList(process, reader, requestId++, listed));
+    QCOMPARE(listed.size(), expected.size());
+    for (qsizetype index = 0; index < expected.size(); ++index) {
+        verifyAnnotationsMatch(listed.at(index), expected.at(index));
+    }
+
+    QVERIFY(sendFrame(process, Frame{offlinepdf::protocol::kVersion, MessageType::Shutdown,
+                                     requestId++, {}}));
+    QVERIFY(readFrame(process, reader, response));
+    QCOMPARE(response.type, MessageType::ShutdownAck);
+    QVERIFY(process.waitForFinished(3000));
+    QCOMPARE(process.exitStatus(), QProcess::NormalExit);
+    QCOMPARE(process.exitCode(), 0);
+}
+
+void WorkerProcessTest::listsExternalAnnotationsAndPreservesUnsupportedOnSave()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QSizeF pageSize(200.0, 100.0);
+    const QString sourcePath = directory.filePath(QStringLiteral("external annotations.pdf"));
+    const QList<QByteArray> annotations = {
+        QByteArrayLiteral(
+            "<< /Type /Annot /Subtype /Highlight /Rect [10 20 50 40] "
+            "/QuadPoints [10 40 50 40 10 20 50 20] /C [1 0 0] /CA 1 /Border [0 0 1] >>"),
+        QByteArrayLiteral(
+            "<< /Type /Annot /Subtype /Ink /Rect [60 10 100 40] "
+            "/InkList [[60 10 80 30 100 15]] /C [0 0 1] /Border [0 0 2] >>"),
+        QByteArrayLiteral(
+            "<< /Type /Annot /Subtype /Text /Rect [110 60 130 80] "
+            "/Contents (External note) /C [0 1 0] /Border [0 0 1] >>"),
+        QByteArrayLiteral(
+            "<< /Type /Annot /Subtype /Square /Rect [140 10 160 30] /C [0 1 1] >>"),
+    };
+    QVERIFY(offlinepdf::test::writePdfFixture(
+        sourcePath,
+        offlinepdf::test::makePdfWithPageAnnotations(
+            QList<QSizeF>{pageSize},
+            QList<QByteArray>{offlinepdf::test::solidPageContent(pageSize, 255, 255, 255)},
+            QList<QList<QByteArray>>{annotations})));
+
+    QProcess process;
+    QVERIFY(startWorker(process));
+    FrameReader reader;
+    QVERIFY(performHandshake(process, reader));
+    Frame response;
+    QVERIFY(expectFrame(process, reader, openDocumentRequest(300, sourcePath),
+                        MessageType::DocumentMetadata, response));
+
+    QList<offlinepdf::protocol::Annotation> listed;
+    QVERIFY(requestAnnotationList(process, reader, 301, listed));
+    QCOMPARE(listed.size(), qsizetype(3));
+
+    QCOMPARE(listed.at(0).pageIndex, 0);
+    QCOMPARE(listed.at(0).type, offlinepdf::protocol::AnnotationType::Highlight);
+    VERIFY_NEAR(listed.at(0).rect.left, 10.0, 1.0e-3);
+    VERIFY_NEAR(listed.at(0).rect.bottom, 20.0, 1.0e-3);
+    VERIFY_NEAR(listed.at(0).rect.right, 50.0, 1.0e-3);
+    VERIFY_NEAR(listed.at(0).rect.top, 40.0, 1.0e-3);
+    QCOMPARE(listed.at(0).color.red, quint8(255));
+    QCOMPARE(listed.at(0).color.green, quint8(0));
+    QCOMPARE(listed.at(0).color.blue, quint8(0));
+    QCOMPARE(listed.at(0).color.alpha, quint8(255));
+    VERIFY_NEAR(listed.at(0).borderWidth, 1.0, 1.0e-4);
+
+    QCOMPARE(listed.at(1).type, offlinepdf::protocol::AnnotationType::Ink);
+    VERIFY_NEAR(listed.at(1).rect.left, 60.0, 1.0e-3);
+    VERIFY_NEAR(listed.at(1).rect.bottom, 10.0, 1.0e-3);
+    VERIFY_NEAR(listed.at(1).rect.right, 100.0, 1.0e-3);
+    VERIFY_NEAR(listed.at(1).rect.top, 40.0, 1.0e-3);
+    QCOMPARE(listed.at(1).color.blue, quint8(255));
+    VERIFY_NEAR(listed.at(1).borderWidth, 2.0, 1.0e-4);
+    QCOMPARE(listed.at(1).strokes.size(), qsizetype(1));
+    QCOMPARE(listed.at(1).strokes.at(0).size(), qsizetype(3));
+    VERIFY_NEAR(listed.at(1).strokes.at(0).at(1).x, 80.0, 1.0e-3);
+    VERIFY_NEAR(listed.at(1).strokes.at(0).at(1).y, 30.0, 1.0e-3);
+
+    QCOMPARE(listed.at(2).type, offlinepdf::protocol::AnnotationType::Text);
+    VERIFY_NEAR(listed.at(2).rect.left, 110.0, 1.0e-3);
+    VERIFY_NEAR(listed.at(2).rect.bottom, 60.0, 1.0e-3);
+    VERIFY_NEAR(listed.at(2).rect.right, 130.0, 1.0e-3);
+    VERIFY_NEAR(listed.at(2).rect.top, 80.0, 1.0e-3);
+    QCOMPARE(listed.at(2).text, QStringLiteral("External note"));
+    QCOMPARE(listed.at(2).color.green, quint8(255));
+
+    const QString savedPath = directory.filePath(QStringLiteral("external saved.pdf"));
+    offlinepdf::protocol::SaveDocumentRequest saveRequest;
+    saveRequest.destination = savedPath;
+    saveRequest.expectedDestination =
+        offlinepdf::protocol::DestinationSnapshot{false, 0, 0};
+    QString reportedPath;
+    QVERIFY(requestSave(process, reader, 302, saveRequest, reportedPath));
+    const QByteArray savedBytes = readFileBytes(savedPath);
+    QVERIFY(savedBytes.contains("/Square"));
+    QVERIFY(saveTempFiles(directory.path()).isEmpty());
+
+    QVERIFY(expectFrame(process, reader,
+                        Frame{offlinepdf::protocol::kVersion, MessageType::CloseDocument, 303, {}},
+                        MessageType::DocumentClosed, response));
+    QVERIFY(expectFrame(process, reader, openDocumentRequest(304, savedPath),
+                        MessageType::DocumentMetadata, response));
+    QVERIFY(requestAnnotationList(process, reader, 305, listed));
+    QCOMPARE(listed.size(), qsizetype(3));
+    QCOMPARE(listed.at(0).type, offlinepdf::protocol::AnnotationType::Highlight);
+    QCOMPARE(listed.at(0).color.red, quint8(255));
+    QCOMPARE(listed.at(2).type, offlinepdf::protocol::AnnotationType::Text);
+    QCOMPARE(listed.at(2).text, QStringLiteral("External note"));
+    QVERIFY(savedBytes.contains("/Square"));
+
+    process.kill();
+    QVERIFY(process.waitForFinished(3000));
+}
+
+void WorkerProcessTest::rejectsInvalidAnnotationAndSaveRequests()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString sourcePath = directory.filePath(QStringLiteral("invalid requests.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(
+        sourcePath, offlinepdf::test::makePdf(QSizeF(100.0, 100.0))));
+
+    QProcess process;
+    QVERIFY(startWorker(process));
+    FrameReader reader;
+    QVERIFY(performHandshake(process, reader));
+
+    QVERIFY(expectError(
+        process, reader, 400, listAnnotationsRequest(400),
+        QStringLiteral("no_document_open")));
+    offlinepdf::protocol::Annotation annotation;
+    annotation.pageIndex = 0;
+    annotation.type = offlinepdf::protocol::AnnotationType::Highlight;
+    annotation.rect = annotationRect(10.0, 10.0, 30.0, 30.0);
+    annotation.color = annotationColor(255, 255, 0, 255);
+    QVERIFY(expectError(
+        process, reader, 401, createAnnotationRequest(401, annotation),
+        QStringLiteral("no_document_open")));
+    offlinepdf::protocol::SaveDocumentRequest saveRequest;
+    saveRequest.destination = directory.filePath(QStringLiteral("unused.pdf"));
+    QVERIFY(expectError(
+        process, reader, 402, saveDocumentRequest(402, saveRequest),
+        QStringLiteral("no_document_open")));
+
+    Frame response;
+    QVERIFY(expectFrame(process, reader, openDocumentRequest(403, sourcePath),
+                        MessageType::DocumentMetadata, response));
+
+    QVERIFY(expectError(
+        process, reader, 404,
+        Frame{offlinepdf::protocol::kVersion, MessageType::CreateAnnotation, 404, "{}"},
+        QStringLiteral("invalid_payload")));
+
+    annotation.pageIndex = 1;
+    QVERIFY(expectError(process, reader, 406, createAnnotationRequest(406, annotation),
+                        QStringLiteral("invalid_page")));
+    annotation.pageIndex = -1;
+    QVERIFY(expectError(process, reader, 407, createAnnotationRequest(407, annotation),
+                        QStringLiteral("invalid_payload")));
+
+    annotation.pageIndex = 0;
+    annotation.rect = annotationRect(20.0, 10.0, 20.0, 30.0);
+    QVERIFY(expectError(process, reader, 408, createAnnotationRequest(408, annotation),
+                        QStringLiteral("invalid_payload")));
+    annotation.rect = annotationRect(10.0, 10.0, 30.0, 30.0);
+    annotation.text = QStringLiteral("not allowed");
+    QVERIFY(expectError(process, reader, 409, createAnnotationRequest(409, annotation),
+                        QStringLiteral("invalid_payload")));
+    annotation.text.clear();
+
+    offlinepdf::protocol::Annotation invalidInk = annotation;
+    invalidInk.type = offlinepdf::protocol::AnnotationType::Ink;
+    invalidInk.strokes = {{offlinepdf::protocol::AnnotationPoint{10.0, 10.0},
+                           offlinepdf::protocol::AnnotationPoint{5.0, 20.0}}};
+    QVERIFY(expectError(process, reader, 410, createAnnotationRequest(410, invalidInk),
+                        QStringLiteral("invalid_payload")));
+
+    offlinepdf::protocol::Annotation invalidText = annotation;
+    invalidText.type = offlinepdf::protocol::AnnotationType::Text;
+    invalidText.text = QStringLiteral("   ");
+    QVERIFY(expectError(process, reader, 411, createAnnotationRequest(411, invalidText),
+                        QStringLiteral("invalid_payload")));
+
+    QVERIFY(expectError(
+        process, reader, 412,
+        Frame{offlinepdf::protocol::kVersion, MessageType::SaveDocument, 412, "{}"},
+        QStringLiteral("invalid_payload")));
+    QVERIFY(expectError(
+        process, reader, 413,
+        Frame{offlinepdf::protocol::kVersion, MessageType::SaveDocument, 413,
+              offlinepdf::protocol::encodeJsonObject(QJsonObject{
+                  {QStringLiteral("destination"), QStringLiteral("   ")},
+                  {QStringLiteral("overwrite"), QStringLiteral("yes")},
+              })},
+        QStringLiteral("invalid_payload")));
+
+    QList<offlinepdf::protocol::Annotation> listed;
+    QVERIFY(requestAnnotationList(process, reader, 414, listed));
+    QVERIFY(listed.isEmpty());
+    QCOMPARE(process.state(), QProcess::Running);
+
+    process.kill();
+    QVERIFY(process.waitForFinished(3000));
+}
+
+void WorkerProcessTest::saveFailuresPreserveSourceDocumentAndCleanUp()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString sourcePath = directory.filePath(QStringLiteral("safe source.pdf"));
+    const QByteArray originalSource =
+        offlinepdf::test::makePdf(QSizeF(160.0, 120.0));
+    QVERIFY(offlinepdf::test::writePdfFixture(sourcePath, originalSource));
+
+    QProcess process;
+    QVERIFY(startWorker(process));
+    FrameReader reader;
+    QVERIFY(performHandshake(process, reader));
+    Frame response;
+    QVERIFY(expectFrame(process, reader, openDocumentRequest(500, sourcePath),
+                        MessageType::DocumentMetadata, response));
+
+    offlinepdf::protocol::Annotation annotation;
+    annotation.pageIndex = 0;
+    annotation.type = offlinepdf::protocol::AnnotationType::Highlight;
+    annotation.rect = annotationRect(10.0, 10.0, 60.0, 40.0);
+    annotation.color = annotationColor(255, 235, 59, 128);
+    annotation.borderWidth = 1.0;
+    QVERIFY(expectFrame(process, reader, createAnnotationRequest(501, annotation),
+                        MessageType::AnnotationCreated, response));
+
+    const auto verifySourceAndDocumentIntact = [&]() -> bool {
+        if (readFileBytes(sourcePath) != originalSource
+            || !saveTempFiles(directory.path()).isEmpty()) {
+            return false;
+        }
+        QList<offlinepdf::protocol::Annotation> listed;
+        if (!requestAnnotationList(process, reader, 599, listed)) {
+            return false;
+        }
+        return listed.size() == 1
+            && std::abs(listed.first().rect.left - 10.0) < 1.0e-3;
+    };
+
+    const QString existingPath = directory.filePath(QStringLiteral("existing.pdf"));
+    const QByteArray existingBytes("existing file contents");
+    QVERIFY(offlinepdf::test::writePdfFixture(existingPath, existingBytes));
+    offlinepdf::protocol::SaveDocumentRequest saveRequest;
+    saveRequest.destination = existingPath;
+    saveRequest.overwrite = false;
+    QVERIFY(expectError(process, reader, 502, saveDocumentRequest(502, saveRequest),
+                        QStringLiteral("destination_exists")));
+    QCOMPARE(readFileBytes(existingPath), existingBytes);
+    QVERIFY(verifySourceAndDocumentIntact());
+
+    saveRequest.destination = sourcePath;
+    saveRequest.overwrite = true;
+    QVERIFY(expectError(process, reader, 503, saveDocumentRequest(503, saveRequest),
+                        QStringLiteral("same_as_source")));
+    QVERIFY(verifySourceAndDocumentIntact());
+
+    const QString symlinkTarget = directory.filePath(QStringLiteral("symlink target.pdf"));
+    const QByteArray symlinkTargetBytes("symlink target contents");
+    QVERIFY(offlinepdf::test::writePdfFixture(symlinkTarget, symlinkTargetBytes));
+    const QString symlinkPath = directory.filePath(QStringLiteral("destination link.pdf"));
+    QVERIFY(QFile::link(symlinkTarget, symlinkPath));
+    saveRequest.destination = symlinkPath;
+    saveRequest.overwrite = true;
+    QVERIFY(expectError(process, reader, 504, saveDocumentRequest(504, saveRequest),
+                        QStringLiteral("symlink_not_allowed")));
+    QVERIFY(QFileInfo(symlinkPath).isSymLink());
+    QCOMPARE(readFileBytes(symlinkTarget), symlinkTargetBytes);
+    QVERIFY(verifySourceAndDocumentIntact());
+
+    const QString hardLinkTarget = directory.filePath(QStringLiteral("hard target.pdf"));
+    const QByteArray hardLinkTargetBytes("hard link contents");
+    QVERIFY(offlinepdf::test::writePdfFixture(hardLinkTarget, hardLinkTargetBytes));
+    const QString hardLinkPath = directory.filePath(QStringLiteral("hard destination.pdf"));
+    QCOMPARE(::link(QFile::encodeName(hardLinkTarget).constData(),
+                    QFile::encodeName(hardLinkPath).constData()),
+             0);
+    saveRequest.destination = hardLinkPath;
+    saveRequest.overwrite = true;
+    QVERIFY(expectError(process, reader, 505, saveDocumentRequest(505, saveRequest),
+                        QStringLiteral("hard_link_not_allowed")));
+    QCOMPARE(readFileBytes(hardLinkTarget), hardLinkTargetBytes);
+    QCOMPARE(readFileBytes(hardLinkPath), hardLinkTargetBytes);
+    QVERIFY(verifySourceAndDocumentIntact());
+
+    const QString changedPath = directory.filePath(QStringLiteral("changed.pdf"));
+    const QByteArray changedBytes("destination before change");
+    QVERIFY(offlinepdf::test::writePdfFixture(changedPath, changedBytes));
+    saveRequest.destination = changedPath;
+    saveRequest.overwrite = true;
+    saveRequest.expectedDestination =
+        offlinepdf::protocol::DestinationSnapshot{true, changedBytes.size() + 1, 12345};
+    QVERIFY(expectError(process, reader, 506, saveDocumentRequest(506, saveRequest),
+                        QStringLiteral("destination_changed")));
+    QCOMPARE(readFileBytes(changedPath), changedBytes);
+    QVERIFY(verifySourceAndDocumentIntact());
+
+    const QString vanishedPath = directory.filePath(QStringLiteral("vanished.pdf"));
+    saveRequest.destination = vanishedPath;
+    saveRequest.overwrite = false;
+    saveRequest.expectedDestination =
+        offlinepdf::protocol::DestinationSnapshot{true, 12, 34};
+    QVERIFY(expectError(process, reader, 507, saveDocumentRequest(507, saveRequest),
+                        QStringLiteral("destination_changed")));
+    QVERIFY(!QFileInfo::exists(vanishedPath));
+    QVERIFY(verifySourceAndDocumentIntact());
+
+    saveRequest.destination =
+        directory.filePath(QStringLiteral("missing folder/out.pdf"));
+    saveRequest.expectedDestination =
+        offlinepdf::protocol::DestinationSnapshot{false, 0, 0};
+    QVERIFY(expectError(process, reader, 508, saveDocumentRequest(508, saveRequest),
+                        QStringLiteral("save_failed")));
+    QVERIFY(verifySourceAndDocumentIntact());
+
+    saveRequest.destination = directory.path();
+    QVERIFY(expectError(process, reader, 509, saveDocumentRequest(509, saveRequest),
+                        QStringLiteral("save_failed")));
+    QVERIFY(verifySourceAndDocumentIntact());
+
+    if (::geteuid() != 0) {
+        const QString readOnlyDirectory = directory.filePath(QStringLiteral("readonly"));
+        QVERIFY(QDir().mkdir(readOnlyDirectory));
+        QCOMPARE(::chmod(QFile::encodeName(readOnlyDirectory).constData(), 0500), 0);
+        saveRequest.destination = readOnlyDirectory + QStringLiteral("/out.pdf");
+        QVERIFY(expectError(process, reader, 510, saveDocumentRequest(510, saveRequest),
+                            QStringLiteral("permission_denied")));
+        QCOMPARE(::chmod(QFile::encodeName(readOnlyDirectory).constData(), 0700), 0);
+        QVERIFY(verifySourceAndDocumentIntact());
+    }
+
+    const QString overwritePath = directory.filePath(QStringLiteral("overwrite.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(overwritePath, QByteArrayLiteral("old contents")));
+    QCOMPARE(::chmod(QFile::encodeName(overwritePath).constData(), 0640), 0);
+    const QFileInfo overwriteInfo(overwritePath);
+    saveRequest.destination = overwritePath;
+    saveRequest.overwrite = true;
+    saveRequest.expectedDestination = offlinepdf::protocol::DestinationSnapshot{
+        true, overwriteInfo.size(), overwriteInfo.lastModified().toMSecsSinceEpoch()};
+    QString reportedPath;
+    QVERIFY(requestSave(process, reader, 511, saveRequest, reportedPath));
+    QCOMPARE(reportedPath, overwritePath);
+    QVERIFY(QFileInfo(overwritePath).size() > 11);
+    struct stat overwriteStatus {};
+    QCOMPARE(::stat(QFile::encodeName(overwritePath).constData(), &overwriteStatus), 0);
+    QCOMPARE(static_cast<int>(overwriteStatus.st_mode & 0777), 0640);
+    QVERIFY(verifySourceAndDocumentIntact());
+
+    const QString afterModifyPath = directory.filePath(QStringLiteral("after modify.pdf"));
+    const QByteArray changedSource =
+        offlinepdf::test::makePdfWithPages(QList<QSizeF>{QSizeF(300.0, 300.0)});
+    QVERIFY(offlinepdf::test::writePdfFixture(sourcePath, changedSource));
+    saveRequest.destination = afterModifyPath;
+    saveRequest.overwrite = false;
+    saveRequest.expectedDestination =
+        offlinepdf::protocol::DestinationSnapshot{false, 0, 0};
+    QVERIFY(expectError(process, reader, 512, saveDocumentRequest(512, saveRequest),
+                        QStringLiteral("source_changed")));
+    QVERIFY(!QFileInfo::exists(afterModifyPath));
+    QVERIFY(saveTempFiles(directory.path()).isEmpty());
+
+    QList<offlinepdf::protocol::Annotation> listed;
+    QVERIFY(requestAnnotationList(process, reader, 513, listed));
+    QCOMPARE(listed.size(), qsizetype(1));
+    QVERIFY(expectFrame(process, reader,
+                        Frame{offlinepdf::protocol::kVersion, MessageType::CloseDocument, 514, {}},
+                        MessageType::DocumentClosed, response));
+
+    process.kill();
+    QVERIFY(process.waitForFinished(3000));
+}
+
+void WorkerProcessTest::enforcesAnnotationLimits()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QSizeF pageSize(200.0, 100.0);
+
+    QList<QByteArray> fullPage;
+    for (int index = 0; index < offlinepdf::protocol::kMaxAnnotationsPerPage; ++index) {
+        fullPage.append(QByteArrayLiteral(
+            "<< /Type /Annot /Subtype /Square /Rect [1 1 2 2] >>"));
+    }
+    const QString fullPath = directory.filePath(QStringLiteral("full page.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(
+        fullPath,
+        offlinepdf::test::makePdfWithPageAnnotations(
+            QList<QSizeF>{pageSize}, QList<QByteArray>{QByteArray()},
+            QList<QList<QByteArray>>{fullPage})));
+
+    QProcess process;
+    QVERIFY(startWorker(process));
+    FrameReader reader;
+    QVERIFY(performHandshake(process, reader));
+    Frame response;
+    QVERIFY(expectFrame(process, reader, openDocumentRequest(600, fullPath),
+                        MessageType::DocumentMetadata, response));
+
+    offlinepdf::protocol::Annotation annotation;
+    annotation.pageIndex = 0;
+    annotation.type = offlinepdf::protocol::AnnotationType::Highlight;
+    annotation.rect = annotationRect(10.0, 10.0, 30.0, 30.0);
+    annotation.color = annotationColor(255, 255, 0, 255);
+    QVERIFY(expectError(process, reader, 601, createAnnotationRequest(601, annotation),
+                        QStringLiteral("resource_limit")));
+
+    QList<offlinepdf::protocol::Annotation> listed;
+    QVERIFY(requestAnnotationList(process, reader, 602, listed));
+    QVERIFY(listed.isEmpty());
+    process.kill();
+    QVERIFY(process.waitForFinished(3000));
+
+    QList<QByteArray> tooManySupported;
+    for (int index = 0; index < offlinepdf::protocol::kMaxAnnotationListCount + 1; ++index) {
+        tooManySupported.append(QByteArrayLiteral(
+            "<< /Type /Annot /Subtype /Highlight /Rect [1 1 2 2] "
+            "/QuadPoints [1 2 2 2 1 1 2 1] /C [1 1 0] >>"));
+    }
+    const QString listPath = directory.filePath(QStringLiteral("too many annotations.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(
+        listPath,
+        offlinepdf::test::makePdfWithPageAnnotations(
+            QList<QSizeF>{pageSize}, QList<QByteArray>{QByteArray()},
+            QList<QList<QByteArray>>{tooManySupported})));
+
+    QProcess listProcess;
+    QVERIFY(startWorker(listProcess));
+    FrameReader listReader;
+    QVERIFY(performHandshake(listProcess, listReader));
+    QVERIFY(expectFrame(listProcess, listReader, openDocumentRequest(610, listPath),
+                        MessageType::DocumentMetadata, response));
+    QVERIFY(expectError(listProcess, listReader, 611, listAnnotationsRequest(611),
+                        QStringLiteral("resource_limit")));
+    listProcess.kill();
+    QVERIFY(listProcess.waitForFinished(3000));
 }
 
 QTEST_GUILESS_MAIN(WorkerProcessTest)

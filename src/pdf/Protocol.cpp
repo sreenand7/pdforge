@@ -5,6 +5,7 @@
 #include <QJsonParseError>
 #include <QtEndian>
 
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -687,6 +688,554 @@ bool parseRenderedTilePayload(QByteArray payload, RenderedTile &tile, QString *e
     payload.remove(0, kRenderedTileHeaderSize);
     parsed.pixels = std::move(payload);
     tile = std::move(parsed);
+    return true;
+}
+
+namespace {
+
+bool readJsonNumber(const QJsonObject &object, const QString &key, double &value, QString *error,
+                    const QString &context)
+{
+    const QJsonValue jsonValue = object.value(key);
+    if (!jsonValue.isDouble()) {
+        setError(error, QStringLiteral("%1 requires numeric %2").arg(context, key));
+        return false;
+    }
+
+    const double rawValue = jsonValue.toDouble();
+    if (!std::isfinite(rawValue)) {
+        setError(error, QStringLiteral("%1 has a non-finite %2").arg(context, key));
+        return false;
+    }
+    value = rawValue;
+    return true;
+}
+
+bool readBoundedNumber(const QJsonObject &object, const QString &key, double &value,
+                       double minimum, double maximum, QString *error, const QString &context)
+{
+    if (!readJsonNumber(object, key, value, error, context)) {
+        return false;
+    }
+    if (value < minimum || value > maximum) {
+        setError(error, QStringLiteral("%1 has an out-of-range %2").arg(context, key));
+        return false;
+    }
+    return true;
+}
+
+bool readJsonInteger64(const QJsonObject &object, const QString &key, qint64 &value,
+                       QString *error, const QString &context)
+{
+    const QJsonValue jsonValue = object.value(key);
+    if (!jsonValue.isDouble()) {
+        setError(error, QStringLiteral("%1 requires numeric %2").arg(context, key));
+        return false;
+    }
+
+    const double rawValue = jsonValue.toDouble();
+    if (!std::isfinite(rawValue) || std::floor(rawValue) != rawValue
+        || rawValue < -static_cast<double>(kMaxJsonInteger)
+        || rawValue > static_cast<double>(kMaxJsonInteger)) {
+        setError(error, QStringLiteral("%1 has an invalid %2").arg(context, key));
+        return false;
+    }
+    value = static_cast<qint64>(rawValue);
+    return true;
+}
+
+bool readCoordinatedNumber(const QJsonObject &object, const QString &key, double &value,
+                           QString *error, const QString &context)
+{
+    return readBoundedNumber(object, key, value, -kMaxAnnotationCoordinate,
+                             kMaxAnnotationCoordinate, error, context);
+}
+
+bool parseAnnotationRect(const QJsonValue &value, AnnotationRect &rect, QString *error)
+{
+    if (!value.isObject()) {
+        setError(error, QStringLiteral("Annotation rect must be an object"));
+        return false;
+    }
+    const QJsonObject object = value.toObject();
+    const QString context = QStringLiteral("Annotation rect");
+    AnnotationRect parsed;
+    if (!readCoordinatedNumber(object, QStringLiteral("left"), parsed.left, error, context)
+        || !readCoordinatedNumber(object, QStringLiteral("bottom"), parsed.bottom, error, context)
+        || !readCoordinatedNumber(object, QStringLiteral("right"), parsed.right, error, context)
+        || !readCoordinatedNumber(object, QStringLiteral("top"), parsed.top, error, context)) {
+        return false;
+    }
+    if (parsed.left > parsed.right || parsed.bottom > parsed.top) {
+        setError(error, QStringLiteral("Annotation rect is inverted"));
+        return false;
+    }
+    rect = parsed;
+    return true;
+}
+
+bool parseAnnotationColor(const QJsonValue &value, AnnotationColor &color, QString *error)
+{
+    if (!value.isObject()) {
+        setError(error, QStringLiteral("Annotation color must be an object"));
+        return false;
+    }
+    const QJsonObject object = value.toObject();
+    const QString context = QStringLiteral("Annotation color");
+    AnnotationColor parsed;
+    const std::array<std::pair<const char *, quint8 *>, 4> channels = {{
+        {"red", &parsed.red},
+        {"green", &parsed.green},
+        {"blue", &parsed.blue},
+        {"alpha", &parsed.alpha},
+    }};
+    for (const auto &[key, destination] : channels) {
+        double channel = 0.0;
+        if (!readBoundedNumber(object, QString::fromLatin1(key), channel, 0.0, 255.0, error,
+                               context)) {
+            return false;
+        }
+        if (std::floor(channel) != channel) {
+            setError(error, QStringLiteral("Annotation color channels must be integers"));
+            return false;
+        }
+        *destination = static_cast<quint8>(channel);
+    }
+    color = parsed;
+    return true;
+}
+
+bool parseAnnotationPoint(const QJsonValue &value, AnnotationPoint &point, QString *error)
+{
+    if (!value.isObject()) {
+        setError(error, QStringLiteral("Annotation point must be an object"));
+        return false;
+    }
+    const QJsonObject object = value.toObject();
+    const QString context = QStringLiteral("Annotation point");
+    AnnotationPoint parsed;
+    if (!readCoordinatedNumber(object, QStringLiteral("x"), parsed.x, error, context)
+        || !readCoordinatedNumber(object, QStringLiteral("y"), parsed.y, error, context)) {
+        return false;
+    }
+    point = parsed;
+    return true;
+}
+
+bool validateAnnotation(const Annotation &annotation, QString *error)
+{
+    if (annotation.pageIndex < 0) {
+        setError(error, QStringLiteral("Annotation page index must not be negative"));
+        return false;
+    }
+    switch (annotation.type) {
+    case AnnotationType::Highlight:
+    case AnnotationType::Underline:
+    case AnnotationType::Ink:
+    case AnnotationType::Text:
+        break;
+    default:
+        setError(error, QStringLiteral("Annotation type is invalid"));
+        return false;
+    }
+
+    const AnnotationRect &rect = annotation.rect;
+    const std::array<double, 4> coordinates = {rect.left, rect.bottom, rect.right, rect.top};
+    for (const double coordinate : coordinates) {
+        if (!std::isfinite(coordinate) || std::abs(coordinate) > kMaxAnnotationCoordinate) {
+            setError(error, QStringLiteral("Annotation rectangle is out of range"));
+            return false;
+        }
+    }
+    if (rect.left > rect.right || rect.bottom > rect.top) {
+        setError(error, QStringLiteral("Annotation rectangle is inverted"));
+        return false;
+    }
+    if (!(rect.right > rect.left) || !(rect.top > rect.bottom)) {
+        setError(error, QStringLiteral("Annotation rectangle must have positive area"));
+        return false;
+    }
+    if (!std::isfinite(annotation.borderWidth) || annotation.borderWidth <= 0.0
+        || annotation.borderWidth > kMaxAnnotationBorderWidth) {
+        setError(error, QStringLiteral("Annotation border width is out of range"));
+        return false;
+    }
+    if (annotation.text.size() > kMaxAnnotationTextLength) {
+        setError(error, QStringLiteral("Annotation text exceeds the maximum length"));
+        return false;
+    }
+    if (annotation.text.contains(QChar('\0'))) {
+        setError(error, QStringLiteral("Annotation text contains a null character"));
+        return false;
+    }
+    if (annotation.strokes.size() > kMaxAnnotationStrokes) {
+        setError(error, QStringLiteral("Annotation has too many strokes"));
+        return false;
+    }
+
+    qsizetype totalPoints = 0;
+    for (const QList<AnnotationPoint> &stroke : annotation.strokes) {
+        if (stroke.isEmpty() || stroke.size() > kMaxAnnotationPointsPerStroke) {
+            setError(error, QStringLiteral("Annotation stroke has an invalid point count"));
+            return false;
+        }
+        totalPoints += stroke.size();
+        if (totalPoints > kMaxAnnotationTotalPoints) {
+            setError(error, QStringLiteral("Annotation has too many points"));
+            return false;
+        }
+        for (const AnnotationPoint &point : stroke) {
+            if (!std::isfinite(point.x) || !std::isfinite(point.y)
+                || std::abs(point.x) > kMaxAnnotationCoordinate
+                || std::abs(point.y) > kMaxAnnotationCoordinate) {
+                setError(error, QStringLiteral("Annotation point is out of range"));
+                return false;
+            }
+        }
+    }
+
+    if (annotation.type == AnnotationType::Ink) {
+        if (annotation.strokes.isEmpty()) {
+            setError(error, QStringLiteral("Ink annotation requires at least one stroke"));
+            return false;
+        }
+        constexpr double tolerance = 1.0e-4;
+        for (const QList<AnnotationPoint> &stroke : annotation.strokes) {
+            if (stroke.size() < 2) {
+                setError(error, QStringLiteral("Ink strokes require at least two points"));
+                return false;
+            }
+            for (const AnnotationPoint &point : stroke) {
+                if (point.x < rect.left - tolerance || point.x > rect.right + tolerance
+                    || point.y < rect.bottom - tolerance || point.y > rect.top + tolerance) {
+                    setError(error,
+                             QStringLiteral("Ink points must lie within the annotation rectangle"));
+                    return false;
+                }
+            }
+        }
+    } else if (!annotation.strokes.isEmpty()) {
+        setError(error, QStringLiteral("Only ink annotations may contain strokes"));
+        return false;
+    }
+
+    if (annotation.type == AnnotationType::Text && annotation.text.trimmed().isEmpty()) {
+        setError(error, QStringLiteral("Text annotations require non-empty text"));
+        return false;
+    }
+    if (annotation.type != AnnotationType::Text && !annotation.text.isEmpty()) {
+        setError(error, QStringLiteral("Only text annotations may contain text"));
+        return false;
+    }
+    return true;
+}
+
+QJsonObject annotationToJson(const Annotation &annotation)
+{
+    QJsonArray strokes;
+    for (const QList<AnnotationPoint> &stroke : annotation.strokes) {
+        QJsonArray points;
+        for (const AnnotationPoint &point : stroke) {
+            points.append(QJsonObject{
+                {QStringLiteral("x"), point.x},
+                {QStringLiteral("y"), point.y},
+            });
+        }
+        strokes.append(points);
+    }
+
+    return QJsonObject{
+        {QStringLiteral("pageIndex"), annotation.pageIndex},
+        {QStringLiteral("type"), static_cast<int>(annotation.type)},
+        {QStringLiteral("rect"),
+         QJsonObject{
+             {QStringLiteral("left"), annotation.rect.left},
+             {QStringLiteral("bottom"), annotation.rect.bottom},
+             {QStringLiteral("right"), annotation.rect.right},
+             {QStringLiteral("top"), annotation.rect.top},
+         }},
+        {QStringLiteral("color"),
+         QJsonObject{
+             {QStringLiteral("red"), static_cast<int>(annotation.color.red)},
+             {QStringLiteral("green"), static_cast<int>(annotation.color.green)},
+             {QStringLiteral("blue"), static_cast<int>(annotation.color.blue)},
+             {QStringLiteral("alpha"), static_cast<int>(annotation.color.alpha)},
+         }},
+        {QStringLiteral("borderWidth"), annotation.borderWidth},
+        {QStringLiteral("strokes"), strokes},
+        {QStringLiteral("text"), annotation.text},
+    };
+}
+
+bool parseAnnotationObject(const QJsonObject &object, Annotation &annotation, QString *error)
+{
+    const QString context = QStringLiteral("Annotation");
+    Annotation parsed;
+    if (!readJsonInteger(object, QStringLiteral("pageIndex"), parsed.pageIndex, error, context)) {
+        return false;
+    }
+
+    double typeValue = 0.0;
+    if (!readBoundedNumber(object, QStringLiteral("type"), typeValue, 1.0, 4.0, error,
+                           context)) {
+        return false;
+    }
+    if (std::floor(typeValue) != typeValue) {
+        setError(error, QStringLiteral("Annotation type must be an integer"));
+        return false;
+    }
+    parsed.type = static_cast<AnnotationType>(static_cast<int>(typeValue));
+
+    if (!parseAnnotationRect(object.value(QStringLiteral("rect")), parsed.rect, error)) {
+        return false;
+    }
+    if (!parseAnnotationColor(object.value(QStringLiteral("color")), parsed.color, error)) {
+        return false;
+    }
+    if (!readBoundedNumber(object, QStringLiteral("borderWidth"), parsed.borderWidth, 1.0e-6,
+                           kMaxAnnotationBorderWidth, error, context)) {
+        return false;
+    }
+
+    const QJsonValue strokesValue = object.value(QStringLiteral("strokes"));
+    if (!strokesValue.isUndefined()) {
+        if (!strokesValue.isArray()) {
+            setError(error, QStringLiteral("Annotation strokes must be an array"));
+            return false;
+        }
+        const QJsonArray strokesArray = strokesValue.toArray();
+        if (strokesArray.size() > kMaxAnnotationStrokes) {
+            setError(error, QStringLiteral("Annotation has too many strokes"));
+            return false;
+        }
+        qsizetype totalPoints = 0;
+        parsed.strokes.reserve(strokesArray.size());
+        for (const QJsonValue &strokeValue : strokesArray) {
+            if (!strokeValue.isArray()) {
+                setError(error, QStringLiteral("Annotation stroke must be an array"));
+                return false;
+            }
+            const QJsonArray pointsArray = strokeValue.toArray();
+            if (pointsArray.size() > kMaxAnnotationPointsPerStroke) {
+                setError(error, QStringLiteral("Annotation stroke has too many points"));
+                return false;
+            }
+            totalPoints += pointsArray.size();
+            if (totalPoints > kMaxAnnotationTotalPoints) {
+                setError(error, QStringLiteral("Annotation has too many points"));
+                return false;
+            }
+            QList<AnnotationPoint> points;
+            points.reserve(pointsArray.size());
+            for (const QJsonValue &pointValue : pointsArray) {
+                AnnotationPoint point;
+                if (!parseAnnotationPoint(pointValue, point, error)) {
+                    return false;
+                }
+                points.append(point);
+            }
+            parsed.strokes.append(std::move(points));
+        }
+    }
+
+    const QJsonValue textValue = object.value(QStringLiteral("text"));
+    if (!textValue.isUndefined()) {
+        if (!textValue.isString()) {
+            setError(error, QStringLiteral("Annotation text must be a string"));
+            return false;
+        }
+        parsed.text = textValue.toString();
+    }
+
+    if (!validateAnnotation(parsed, error)) {
+        return false;
+    }
+    annotation = std::move(parsed);
+    return true;
+}
+
+} // namespace
+
+QByteArray createAnnotationPayload(const Annotation &annotation)
+{
+    return annotationPayload(annotation);
+}
+
+bool parseCreateAnnotationPayload(const QByteArray &payload, Annotation &annotation,
+                                  QString *error)
+{
+    return parseAnnotationPayload(payload, annotation, error);
+}
+
+QByteArray annotationPayload(const Annotation &annotation)
+{
+    return encodeJsonObject(annotationToJson(annotation));
+}
+
+bool parseAnnotationPayload(const QByteArray &payload, Annotation &annotation, QString *error)
+{
+    QJsonObject object;
+    if (!decodeJsonObject(payload, object, error)) {
+        return false;
+    }
+    return parseAnnotationObject(object, annotation, error);
+}
+
+QByteArray annotationListPayload(const QList<Annotation> &annotations)
+{
+    QJsonArray array;
+    for (const Annotation &annotation : annotations) {
+        array.append(annotationToJson(annotation));
+    }
+    return encodeJsonObject(QJsonObject{
+        {QStringLiteral("annotations"), array},
+    });
+}
+
+bool parseAnnotationListPayload(const QByteArray &payload, QList<Annotation> &annotations,
+                                QString *error)
+{
+    QJsonObject object;
+    if (!decodeJsonObject(payload, object, error)) {
+        return false;
+    }
+    const QJsonValue annotationsValue = object.value(QStringLiteral("annotations"));
+    if (!annotationsValue.isArray()) {
+        setError(error, QStringLiteral("Annotation list requires an annotations array"));
+        return false;
+    }
+    const QJsonArray array = annotationsValue.toArray();
+    if (array.size() > kMaxAnnotationListCount) {
+        setError(error, QStringLiteral("Annotation list has too many entries"));
+        return false;
+    }
+    QList<Annotation> parsed;
+    parsed.reserve(array.size());
+    for (const QJsonValue &entry : array) {
+        if (!entry.isObject()) {
+            setError(error, QStringLiteral("Annotation list entries must be objects"));
+            return false;
+        }
+        Annotation annotation;
+        if (!parseAnnotationObject(entry.toObject(), annotation, error)) {
+            return false;
+        }
+        parsed.append(std::move(annotation));
+    }
+    annotations = std::move(parsed);
+    return true;
+}
+
+QByteArray saveDocumentPayload(const SaveDocumentRequest &request)
+{
+    QJsonObject object{
+        {QStringLiteral("destination"), request.destination},
+        {QStringLiteral("overwrite"), request.overwrite},
+    };
+    if (request.expectedDestination.has_value()) {
+        const DestinationSnapshot &snapshot = *request.expectedDestination;
+        object.insert(QStringLiteral("expectedDestination"),
+                      QJsonObject{
+                          {QStringLiteral("exists"), snapshot.exists},
+                          {QStringLiteral("size"), static_cast<double>(snapshot.size)},
+                          {QStringLiteral("lastModifiedMs"),
+                           static_cast<double>(snapshot.lastModifiedMs)},
+                      });
+    }
+    return encodeJsonObject(object);
+}
+
+bool parseSaveDocumentPayload(const QByteArray &payload, SaveDocumentRequest &request,
+                              QString *error)
+{
+    QJsonObject object;
+    if (!decodeJsonObject(payload, object, error)) {
+        return false;
+    }
+
+    const QJsonValue destinationValue = object.value(QStringLiteral("destination"));
+    if (!destinationValue.isString()) {
+        setError(error, QStringLiteral("SaveDocument requires a string destination"));
+        return false;
+    }
+    const QString destination = destinationValue.toString();
+    if (destination.isEmpty()) {
+        setError(error, QStringLiteral("Save destination is empty"));
+        return false;
+    }
+    if (destination.contains(QChar('\0'))) {
+        setError(error, QStringLiteral("Save destination contains a null character"));
+        return false;
+    }
+    if (destination.size() > kMaxSavePathLength) {
+        setError(error, QStringLiteral("Save destination exceeds the maximum length"));
+        return false;
+    }
+
+    SaveDocumentRequest parsed;
+    parsed.destination = destination;
+
+    const QJsonValue overwriteValue = object.value(QStringLiteral("overwrite"));
+    if (!overwriteValue.isUndefined()) {
+        if (!overwriteValue.isBool()) {
+            setError(error, QStringLiteral("Save overwrite flag must be a boolean"));
+            return false;
+        }
+        parsed.overwrite = overwriteValue.toBool();
+    }
+
+    const QJsonValue expectedValue = object.value(QStringLiteral("expectedDestination"));
+    if (!expectedValue.isUndefined() && !expectedValue.isNull()) {
+        if (!expectedValue.isObject()) {
+            setError(error, QStringLiteral("Save expected destination must be an object"));
+            return false;
+        }
+        const QJsonObject expectedObject = expectedValue.toObject();
+        const QString context = QStringLiteral("Expected destination");
+        const QJsonValue existsValue = expectedObject.value(QStringLiteral("exists"));
+        if (!existsValue.isBool()) {
+            setError(error, QStringLiteral("Expected destination requires a boolean exists"));
+            return false;
+        }
+        DestinationSnapshot snapshot;
+        snapshot.exists = existsValue.toBool();
+        if (!readJsonInteger64(expectedObject, QStringLiteral("size"), snapshot.size, error,
+                               context)
+            || !readJsonInteger64(expectedObject, QStringLiteral("lastModifiedMs"),
+                                  snapshot.lastModifiedMs, error, context)) {
+            return false;
+        }
+        if (snapshot.size < 0) {
+            setError(error, QStringLiteral("Expected destination size must not be negative"));
+            return false;
+        }
+        parsed.expectedDestination = snapshot;
+    }
+
+    request = std::move(parsed);
+    return true;
+}
+
+QByteArray documentSavedPayload(const QString &path)
+{
+    return encodeJsonObject(QJsonObject{
+        {QStringLiteral("path"), path},
+    });
+}
+
+bool parseDocumentSavedPayload(const QByteArray &payload, QString &path, QString *error)
+{
+    QJsonObject object;
+    if (!decodeJsonObject(payload, object, error)) {
+        return false;
+    }
+    const QJsonValue pathValue = object.value(QStringLiteral("path"));
+    if (!pathValue.isString() || pathValue.toString().isEmpty()
+        || pathValue.toString().contains(QChar('\0'))) {
+        setError(error, QStringLiteral("DocumentSaved payload requires a valid path"));
+        return false;
+    }
+    path = pathValue.toString();
     return true;
 }
 

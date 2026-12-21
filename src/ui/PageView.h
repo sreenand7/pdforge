@@ -6,6 +6,7 @@
 #include <QAbstractScrollArea>
 #include <QHash>
 #include <QList>
+#include <QPointF>
 #include <QRectF>
 #include <QSet>
 #include <QSize>
@@ -24,6 +25,14 @@ public:
         Custom,
         FitWidth,
         FitPage,
+    };
+
+    enum class AnnotationTool {
+        None,
+        Highlight,
+        Underline,
+        Ink,
+        Text,
     };
 
     static constexpr int kTileSize = 512;
@@ -55,11 +64,18 @@ public:
     void fitWidth();
     void fitPage();
 
+    void setAnnotationTool(AnnotationTool tool);
+    AnnotationTool annotationTool() const;
+    void invalidateCurrentPage();
+
 signals:
     void pageChanged(int pageIndex);
     void zoomChanged(int percent);
     void renderStateChanged(bool rendering);
     void renderFailed(int pageIndex, const QString &code, const QString &message);
+    void annotationRequested(const offlinepdf::protocol::Annotation &annotation);
+    void textAnnotationRequested(int pageIndex,
+                                 const offlinepdf::protocol::AnnotationRect &rect);
 
 protected:
     bool viewportEvent(QEvent *event) override;
@@ -75,6 +91,14 @@ private:
 
     void handleViewportResize();
     void paintViewport();
+    void paintAnnotationPreview(QPainter &painter) const;
+    bool handleAnnotationMousePress(const QPointF &position);
+    void handleAnnotationMouseMove(const QPointF &position);
+    void handleAnnotationMouseRelease(const QPointF &position);
+    bool viewportToPagePoint(const QPointF &viewportPosition, bool clampToPage,
+                             QPointF *pagePoint) const;
+    QPointF pagePointToViewport(const QPointF &pagePoint) const;
+    void resetAnnotationInteraction();
     void updateLayout(bool resetScroll);
     void updateScrollBars();
     void updateVisibleTiles();
@@ -118,4 +142,11 @@ private:
     bool rendering_ = false;
     bool layoutUpdating_ = false;
     bool resizePending_ = false;
+
+    AnnotationTool annotationTool_ = AnnotationTool::None;
+    bool annotationDragActive_ = false;
+    QPointF annotationDragStartViewport_;
+    QPointF annotationDragStartPage_;
+    QPointF annotationDragCurrentPage_;
+    QList<QPointF> inkPoints_;
 };

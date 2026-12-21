@@ -4,16 +4,20 @@
 #include "ui/PageView.h"
 
 #include <QAction>
+#include <QActionGroup>
 #include <QApplication>
 #include <QCoreApplication>
+#include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFont>
 #include <QIcon>
+#include <QInputDialog>
 #include <QLabel>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QStatusBar>
@@ -86,6 +90,71 @@ QString renderErrorMessage(const QString &code, const QString &fallback)
     return fallback.isEmpty() ? MainWindow::tr("The page could not be rendered.") : fallback;
 }
 
+QString annotationErrorMessage(const QString &code, const QString &fallback)
+{
+    if (code == QStringLiteral("no_document_open")) {
+        return MainWindow::tr("No document is open.");
+    }
+    if (code == QStringLiteral("invalid_page")) {
+        return MainWindow::tr("The requested page is not available.");
+    }
+    if (code == QStringLiteral("resource_limit")) {
+        return MainWindow::tr("The annotation limit was reached.");
+    }
+    if (code == QStringLiteral("invalid_payload")) {
+        return MainWindow::tr("The annotation is not valid.");
+    }
+    if (code == QStringLiteral("annotation_failed")) {
+        return MainWindow::tr("PDFium could not add the annotation.");
+    }
+    return fallback.isEmpty() ? MainWindow::tr("The annotation could not be added.") : fallback;
+}
+
+QString saveErrorMessage(const QString &code, const QString &fallback)
+{
+    if (code == QStringLiteral("no_document_open")) {
+        return MainWindow::tr("No document is open.");
+    }
+    if (code == QStringLiteral("destination_exists")) {
+        return MainWindow::tr("The destination file already exists.");
+    }
+    if (code == QStringLiteral("same_as_source")) {
+        return MainWindow::tr("Choose a different file to preserve the original PDF.");
+    }
+    if (code == QStringLiteral("source_changed")) {
+        return MainWindow::tr("The open PDF changed on disk. Reopen it before saving.");
+    }
+    if (code == QStringLiteral("destination_changed")) {
+        return MainWindow::tr("The destination file changed after it was selected.");
+    }
+    if (code == QStringLiteral("symlink_not_allowed")) {
+        return MainWindow::tr("Symbolic links cannot be replaced.");
+    }
+    if (code == QStringLiteral("hard_link_not_allowed")) {
+        return MainWindow::tr("The destination has multiple hard links and cannot be replaced.");
+    }
+    if (code == QStringLiteral("permission_denied")) {
+        return MainWindow::tr("Permission was denied while saving.");
+    }
+    if (code == QStringLiteral("validation_failed")) {
+        return MainWindow::tr("The saved PDF could not be validated.");
+    }
+    if (code == QStringLiteral("save_failed")) {
+        return MainWindow::tr("The PDF could not be written.");
+    }
+    return fallback.isEmpty() ? MainWindow::tr("The document could not be saved.") : fallback;
+}
+
+offlinepdf::protocol::AnnotationColor textAnnotationColor()
+{
+    offlinepdf::protocol::AnnotationColor color;
+    color.red = 255;
+    color.green = 220;
+    color.blue = 0;
+    color.alpha = 255;
+    return color;
+}
+
 } // namespace
 
 MainWindow::MainWindow(QWidget *parent)
@@ -151,6 +220,17 @@ MainWindow::MainWindow(const QString &workerProgram, QWidget *parent)
         updateRenderStateUi();
     });
     connect(pageView_, &PageView::renderFailed, this, &MainWindow::handlePageRenderFailed);
+    connect(pageView_, &PageView::annotationRequested, this,
+            &MainWindow::handleAnnotationRequested);
+    connect(pageView_, &PageView::textAnnotationRequested, this,
+            &MainWindow::handleTextAnnotationRequested);
+
+    connect(workerClient_, &WorkerClient::documentSaved, this, &MainWindow::handleDocumentSaved);
+    connect(workerClient_, &WorkerClient::saveError, this, &MainWindow::handleSaveError);
+    connect(workerClient_, &WorkerClient::annotationCreated, this,
+            &MainWindow::handleAnnotationCreated);
+    connect(workerClient_, &WorkerClient::annotationError, this,
+            &MainWindow::handleAnnotationError);
 }
 
 void MainWindow::createActions()
@@ -163,6 +243,16 @@ void MainWindow::createActions()
     openAction_->setShortcut(QKeySequence::Open);
     openAction_->setStatusTip(tr("Open a PDF document"));
     connect(openAction_, &QAction::triggered, this, &MainWindow::chooseDocument);
+
+    saveAsAction_ = new QAction(
+        themedIcon(QStringLiteral("document-save-as"), QStyle::SP_DialogSaveButton, this),
+        tr("Save &As..."),
+        this);
+    saveAsAction_->setObjectName(QStringLiteral("actionSaveAs"));
+    saveAsAction_->setShortcut(QKeySequence::SaveAs);
+    saveAsAction_->setStatusTip(tr("Save the annotated PDF to a new file"));
+    saveAsAction_->setEnabled(false);
+    connect(saveAsAction_, &QAction::triggered, this, &MainWindow::chooseSaveDestination);
 
     closeAction_ = new QAction(tr("&Close Document"), this);
     closeAction_->setObjectName(QStringLiteral("actionClose"));
@@ -268,6 +358,53 @@ void MainWindow::createActions()
         }
     });
 
+    annotationActionGroup_ = new QActionGroup(this);
+    annotationActionGroup_->setExclusive(true);
+    annotationActionGroup_->setExclusionPolicy(QActionGroup::ExclusionPolicy::ExclusiveOptional);
+
+    const auto makeAnnotationAction = [this](const QString &objectName, const QString &text,
+                                             const QString &tip) {
+        auto *action = new QAction(text, this);
+        action->setObjectName(objectName);
+        action->setStatusTip(tip);
+        action->setCheckable(true);
+        action->setEnabled(false);
+        annotationActionGroup_->addAction(action);
+        return action;
+    };
+
+    highlightAction_ = makeAnnotationAction(
+        QStringLiteral("actionHighlight"), tr("&Highlight"),
+        tr("Drag on the page to add a translucent highlight"));
+    underlineAction_ = makeAnnotationAction(
+        QStringLiteral("actionUnderline"), tr("&Underline"),
+        tr("Drag on the page to underline an area"));
+    inkAction_ = makeAnnotationAction(
+        QStringLiteral("actionInk"), tr("&Freehand Drawing"),
+        tr("Drag on the page to draw freehand ink"));
+    textAction_ = makeAnnotationAction(
+        QStringLiteral("actionText"), tr("&Text Note"),
+        tr("Click on the page to place a text note"));
+
+    connect(annotationActionGroup_, &QActionGroup::triggered, this, [this](QAction *action) {
+        if (!documentOpen_ || busy_ || pageView_ == nullptr) {
+            return;
+        }
+        PageView::AnnotationTool tool = PageView::AnnotationTool::None;
+        if (action != nullptr && action->isChecked()) {
+            if (action == highlightAction_) {
+                tool = PageView::AnnotationTool::Highlight;
+            } else if (action == underlineAction_) {
+                tool = PageView::AnnotationTool::Underline;
+            } else if (action == inkAction_) {
+                tool = PageView::AnnotationTool::Ink;
+            } else if (action == textAction_) {
+                tool = PageView::AnnotationTool::Text;
+            }
+        }
+        pageView_->setAnnotationTool(tool);
+    });
+
     aboutAction_ = new QAction(tr("&About PDForge"), this);
     aboutAction_->setObjectName(QStringLiteral("actionAbout"));
     connect(aboutAction_, &QAction::triggered, this, &MainWindow::showAboutDialog);
@@ -278,6 +415,7 @@ void MainWindow::createMenus()
     QMenu *fileMenu = menuBar()->addMenu(tr("&File"));
     fileMenu->setObjectName(QStringLiteral("fileMenu"));
     fileMenu->addAction(openAction_);
+    fileMenu->addAction(saveAsAction_);
     fileMenu->addAction(closeAction_);
     fileMenu->addSeparator();
     fileMenu->addAction(quitAction_);
@@ -294,6 +432,13 @@ void MainWindow::createMenus()
     viewMenu->addSeparator();
     viewMenu->addAction(fitPageAction_);
     viewMenu->addAction(fitWidthAction_);
+
+    QMenu *annotationMenu = menuBar()->addMenu(tr("&Annotate"));
+    annotationMenu->setObjectName(QStringLiteral("annotationMenu"));
+    annotationMenu->addAction(highlightAction_);
+    annotationMenu->addAction(underlineAction_);
+    annotationMenu->addAction(inkAction_);
+    annotationMenu->addAction(textAction_);
 
     QMenu *helpMenu = menuBar()->addMenu(tr("&Help"));
     helpMenu->setObjectName(QStringLiteral("helpMenu"));
@@ -337,6 +482,11 @@ void MainWindow::createToolBar()
     toolBar->addAction(resetZoomAction_);
     toolBar->addAction(fitWidthAction_);
     toolBar->addAction(fitPageAction_);
+    toolBar->addSeparator();
+    toolBar->addAction(highlightAction_);
+    toolBar->addAction(underlineAction_);
+    toolBar->addAction(inkAction_);
+    toolBar->addAction(textAction_);
 }
 
 void MainWindow::createCentralWidget()
@@ -569,6 +719,11 @@ void MainWindow::handleDocumentOpened(
     pendingOpenPath_.clear();
     documentMetadata_ = metadata;
     documentOpen_ = true;
+    documentModified_ = false;
+    saveRequestId_ = 0;
+    lastSavedPath_.clear();
+    pendingAnnotationRequests_.clear();
+    clearAnnotationTool();
     pageRenderFailed_ = false;
     setBusy(false);
     hideError();
@@ -576,6 +731,7 @@ void MainWindow::handleDocumentOpened(
     pageView_->setDocument(metadata);
     updateNavigationUi();
     updateZoomUi();
+    updateAnnotationUi();
     updateRenderStateUi();
 }
 
@@ -587,9 +743,14 @@ void MainWindow::handleDocumentClosed(quint64 requestId)
 
     closeRequestId_ = 0;
     documentOpen_ = false;
+    documentModified_ = false;
+    saveRequestId_ = 0;
+    lastSavedPath_.clear();
+    pendingAnnotationRequests_.clear();
     documentMetadata_ = {};
     currentDocumentPath_.clear();
     clearPageView();
+    clearAnnotationTool();
     pageRenderFailed_ = false;
     updateDocumentUi();
 
@@ -618,9 +779,14 @@ void MainWindow::handleDocumentError(quint64 requestId, const QString &code,
     }
     pendingOpenPath_.clear();
     documentOpen_ = false;
+    documentModified_ = false;
+    saveRequestId_ = 0;
+    lastSavedPath_.clear();
+    pendingAnnotationRequests_.clear();
     documentMetadata_ = {};
     currentDocumentPath_.clear();
     clearPageView();
+    clearAnnotationTool();
     pageRenderFailed_ = false;
     setBusy(false);
     updateDocumentUi();
@@ -653,11 +819,16 @@ void MainWindow::handleWorkerError(const QString &message)
 {
     openRequestId_ = 0;
     closeRequestId_ = 0;
+    saveRequestId_ = 0;
     pendingOpenPath_.clear();
+    pendingAnnotationRequests_.clear();
     documentOpen_ = false;
+    documentModified_ = false;
+    lastSavedPath_.clear();
     documentMetadata_ = {};
     currentDocumentPath_.clear();
     clearPageView();
+    clearAnnotationTool();
     pageRenderFailed_ = false;
     setBusy(false);
     updateDocumentUi();
@@ -671,6 +842,7 @@ void MainWindow::closeDocument()
     }
 
     hideError();
+    clearAnnotationTool();
     clearPageView();
     pageRenderFailed_ = false;
     setBusy(true);
@@ -681,10 +853,216 @@ void MainWindow::closeDocument()
     }
 }
 
+bool MainWindow::hasUnsavedChanges() const
+{
+    return documentModified_;
+}
+
+void MainWindow::chooseSaveDestination()
+{
+    if (!documentOpen_ || busy_) {
+        return;
+    }
+
+    QString suggestedPath = lastSavedPath_.isEmpty() ? currentDocumentPath_ : lastSavedPath_;
+    if (suggestedPath.isEmpty()) {
+        suggestedPath = QDir::home().filePath(QStringLiteral("untitled.pdf"));
+    }
+    QString destination = QFileDialog::getSaveFileName(
+        this, tr("Save PDF As"), suggestedPath,
+        tr("PDF documents (*.pdf);;All files (*)"));
+    if (destination.isEmpty()) {
+        return;
+    }
+    if (QFileInfo(destination).suffix().isEmpty()) {
+        destination += QStringLiteral(".pdf");
+    }
+
+    // The save dialog has already asked for confirmation when an existing
+    // file was selected. The worker still rechecks the destination snapshot
+    // and rejects symbolic links, hard links, and the open source file.
+    const bool overwrite = QFileInfo::exists(destination);
+    saveDocumentAs(destination, overwrite);
+}
+
+void MainWindow::saveDocumentAs(const QString &destination, bool overwrite)
+{
+    if (!documentOpen_ || busy_ || destination.trimmed().isEmpty()) {
+        return;
+    }
+    if (destination.contains(QChar('\0')) || destination.size() > offlinepdf::protocol::kMaxSavePathLength) {
+        showError(tr("Could not save the document: the destination path is invalid."));
+        return;
+    }
+
+    const QString absoluteDestination =
+        QDir::cleanPath(QFileInfo(destination).absoluteFilePath());
+    if (absoluteDestination.isEmpty() || !QDir::isAbsolutePath(absoluteDestination)) {
+        showError(tr("Could not save the document: the destination path is invalid."));
+        return;
+    }
+
+    offlinepdf::protocol::SaveDocumentRequest request;
+    request.destination = absoluteDestination;
+    request.overwrite = overwrite;
+
+    offlinepdf::protocol::DestinationSnapshot snapshot;
+    const QFileInfo destinationInfo(absoluteDestination);
+    if (destinationInfo.exists()) {
+        snapshot.exists = true;
+        snapshot.size = destinationInfo.size();
+        snapshot.lastModifiedMs = destinationInfo.lastModified().toMSecsSinceEpoch();
+    }
+    request.expectedDestination = snapshot;
+
+    hideError();
+    saveRequestId_ = workerClient_->saveDocument(request);
+    if (saveRequestId_ == 0) {
+        showError(tr("Could not save the document: the worker is not available."));
+        return;
+    }
+    setBusy(true);
+    documentStatusLabel_->setText(
+        tr("Saving %1...").arg(QFileInfo(absoluteDestination).fileName()));
+}
+
+void MainWindow::handleDocumentSaved(quint64 requestId, const QString &path)
+{
+    if (requestId != saveRequestId_) {
+        return;
+    }
+
+    saveRequestId_ = 0;
+    documentModified_ = false;
+    lastSavedPath_ = path;
+    setBusy(false);
+    updateDocumentUi();
+    hideError();
+    const QFileInfo savedInfo(path);
+    const QString savedName = savedInfo.fileName().isEmpty() ? path : savedInfo.fileName();
+    statusBar()->showMessage(tr("Saved to %1").arg(savedName), 4000);
+}
+
+void MainWindow::handleSaveError(quint64 requestId, const QString &code, const QString &message)
+{
+    if (requestId != saveRequestId_) {
+        return;
+    }
+
+    saveRequestId_ = 0;
+    setBusy(false);
+    updateDocumentUi();
+    showError(tr("Could not save the document: %1").arg(saveErrorMessage(code, message)));
+}
+
+void MainWindow::handleAnnotationRequested(
+    const offlinepdf::protocol::Annotation &annotation)
+{
+    if (!documentOpen_ || busy_) {
+        return;
+    }
+    submitAnnotation(annotation);
+}
+
+void MainWindow::handleTextAnnotationRequested(
+    int pageIndex, const offlinepdf::protocol::AnnotationRect &rect)
+{
+    if (!documentOpen_ || busy_) {
+        return;
+    }
+
+    bool accepted = false;
+    const QString text = QInputDialog::getMultiLineText(
+        this, tr("Add Text Note"), tr("Annotation text:"), QString(), &accepted);
+    if (!accepted) {
+        return;
+    }
+    if (text.trimmed().isEmpty()) {
+        return;
+    }
+    if (text.size() > offlinepdf::protocol::kMaxAnnotationTextLength) {
+        showError(tr("Text note is too long (maximum %1 characters).")
+                      .arg(offlinepdf::protocol::kMaxAnnotationTextLength));
+        return;
+    }
+
+    offlinepdf::protocol::Annotation annotation;
+    annotation.pageIndex = pageIndex;
+    annotation.type = offlinepdf::protocol::AnnotationType::Text;
+    annotation.rect = rect;
+    annotation.color = textAnnotationColor();
+    annotation.borderWidth = 1.0;
+    annotation.text = text;
+    submitAnnotation(annotation);
+}
+
+bool MainWindow::submitAnnotation(const offlinepdf::protocol::Annotation &annotation)
+{
+    if (!documentOpen_ || busy_ || workerClient_ == nullptr) {
+        return false;
+    }
+
+    const quint64 requestId = workerClient_->createAnnotation(annotation);
+    if (requestId == 0) {
+        showError(tr("Could not add the annotation: the worker is not available."));
+        return false;
+    }
+    pendingAnnotationRequests_.insert(requestId);
+    hideError();
+    return true;
+}
+
+void MainWindow::handleAnnotationCreated(
+    quint64 requestId, const offlinepdf::protocol::Annotation &annotation)
+{
+    Q_UNUSED(annotation);
+    if (!pendingAnnotationRequests_.remove(requestId)) {
+        return;
+    }
+    if (!documentOpen_) {
+        return;
+    }
+
+    documentModified_ = true;
+    if (pageView_ != nullptr) {
+        pageView_->invalidateCurrentPage();
+    }
+    updateWindowTitle();
+    updateAnnotationUi();
+}
+
+void MainWindow::handleAnnotationError(quint64 requestId, const QString &code,
+                                       const QString &message)
+{
+    if (!pendingAnnotationRequests_.remove(requestId)) {
+        return;
+    }
+    if (!documentOpen_) {
+        return;
+    }
+
+    showError(tr("Could not add the annotation: %1")
+                  .arg(annotationErrorMessage(code, message)));
+}
+
 void MainWindow::clearPageView()
 {
+    pendingAnnotationRequests_.clear();
     if (pageView_ != nullptr) {
         pageView_->clearDocument();
+    }
+}
+
+void MainWindow::clearAnnotationTool()
+{
+    if (annotationActionGroup_ != nullptr) {
+        const QSignalBlocker blocker(annotationActionGroup_);
+        for (QAction *action : annotationActionGroup_->actions()) {
+            action->setChecked(false);
+        }
+    }
+    if (pageView_ != nullptr) {
+        pageView_->setAnnotationTool(PageView::AnnotationTool::None);
     }
 }
 
@@ -775,15 +1153,20 @@ void MainWindow::updateDocumentUi()
 {
     if (!documentOpen_) {
         clearPageView();
+        clearAnnotationTool();
         contentStack_->setCurrentIndex(0);
         emptyState_->show();
         documentInfo_->hide();
         closeAction_->setEnabled(false);
+        saveAsAction_->setEnabled(false);
         setWindowTitle(tr("PDForge"));
         documentStatusLabel_->setText(tr("No document open"));
+        documentModified_ = false;
+        lastSavedPath_.clear();
         pageRenderFailed_ = false;
         updateNavigationUi();
         updateZoomUi();
+        updateAnnotationUi();
         updateRenderStateUi();
         return;
     }
@@ -791,7 +1174,7 @@ void MainWindow::updateDocumentUi()
     const QFileInfo fileInfo(currentDocumentPath_);
     const QString displayName =
         fileInfo.fileName().isEmpty() ? currentDocumentPath_ : fileInfo.fileName();
-    setWindowTitle(tr("%1 - PDForge").arg(displayName));
+    updateWindowTitle();
     documentNameLabel_->setText(displayName);
 
     QString metadataText = pageCountText(documentMetadata_.pageCount);
@@ -807,9 +1190,65 @@ void MainWindow::updateDocumentUi()
     emptyState_->hide();
     documentInfo_->show();
     closeAction_->setEnabled(!busy_);
+    saveAsAction_->setEnabled(!busy_);
     updateNavigationUi();
     updateZoomUi();
+    updateAnnotationUi();
     updateRenderStateUi();
+}
+
+void MainWindow::updateWindowTitle()
+{
+    if (!documentOpen_) {
+        setWindowTitle(tr("PDForge"));
+        return;
+    }
+
+    const QFileInfo fileInfo(currentDocumentPath_);
+    const QString displayName =
+        fileInfo.fileName().isEmpty() ? currentDocumentPath_ : fileInfo.fileName();
+    setWindowTitle(documentModified_ ? tr("%1* - PDForge").arg(displayName)
+                                     : tr("%1 - PDForge").arg(displayName));
+}
+
+void MainWindow::updateAnnotationUi()
+{
+    const bool enabled = documentOpen_ && !busy_ && pageView_ != nullptr;
+    if (saveAsAction_ != nullptr) {
+        saveAsAction_->setEnabled(documentOpen_ && !busy_);
+    }
+    if (highlightAction_ != nullptr) {
+        highlightAction_->setEnabled(enabled);
+    }
+    if (underlineAction_ != nullptr) {
+        underlineAction_->setEnabled(enabled);
+    }
+    if (inkAction_ != nullptr) {
+        inkAction_->setEnabled(enabled);
+    }
+    if (textAction_ != nullptr) {
+        textAction_->setEnabled(enabled);
+    }
+
+    if (!enabled && annotationActionGroup_ != nullptr
+        && annotationActionGroup_->checkedAction() != nullptr) {
+        clearAnnotationTool();
+    } else if (pageView_ != nullptr && annotationActionGroup_ != nullptr) {
+        QAction *checked = annotationActionGroup_->checkedAction();
+        PageView::AnnotationTool tool = PageView::AnnotationTool::None;
+        if (checked == highlightAction_) {
+            tool = PageView::AnnotationTool::Highlight;
+        } else if (checked == underlineAction_) {
+            tool = PageView::AnnotationTool::Underline;
+        } else if (checked == inkAction_) {
+            tool = PageView::AnnotationTool::Ink;
+        } else if (checked == textAction_) {
+            tool = PageView::AnnotationTool::Text;
+        }
+        if (pageView_->annotationTool() != tool) {
+            pageView_->setAnnotationTool(tool);
+        }
+    }
 }
 
 void MainWindow::setBusy(bool busy)
@@ -817,8 +1256,15 @@ void MainWindow::setBusy(bool busy)
     busy_ = busy;
     openAction_->setEnabled(!busy_);
     closeAction_->setEnabled(documentOpen_ && !busy_);
+    if (saveAsAction_ != nullptr) {
+        saveAsAction_->setEnabled(documentOpen_ && !busy_);
+    }
+    if (busy_) {
+        clearAnnotationTool();
+    }
     updateNavigationUi();
     updateZoomUi();
+    updateAnnotationUi();
 }
 
 void MainWindow::showError(const QString &message)

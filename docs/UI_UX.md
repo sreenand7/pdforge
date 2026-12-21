@@ -11,7 +11,15 @@ Use a modern, minimal interface with familiar Linux desktop behavior. The applic
 - Collapsible sidebars for thumbnails, outline, annotation list, and properties when those features exist.
 - A status area for the current page, page count, zoom, and task progress where useful.
 
-The first milestone has an empty state, menu bar, basic toolbar, status area, and one document view. Sidebars and annotation controls are added with their features.
+The first milestone has an empty state, menu bar, basic toolbar, status area, and one document view. File > Save As is available when a document is open. The Annotate menu provides Highlight, Underline, Freehand Drawing, and Text Note tools; each tool stays active until switched or unchecked, and annotation actions are enabled only while a document is open and the application is not busy. Sidebars and fuller annotation controls are added with those features.
+
+## Annotation interaction
+
+- Highlight and Underline use a drag rectangle over the page; Ink records the mouse path; Text Note opens a multi-line dialog after clicking the page.
+- Available tools show a crosshair cursor. Clicking outside the page, dragging too briefly, or creating an Ink gesture with fewer than two points is ignored.
+- Annotation previews are painted as an overlay while dragging; after the worker accepts an annotation, the current page is rerendered and the window title shows `filename* - PDForge` until saved.
+- Save As never silently overwrites the open source PDF and keeps the current document open with a visible error if saving fails. Closing or replacing the document discards unsaved annotations after the document's worker instance is reset.
+- The current implementation has no select/move/delete, undo/redo, or annotation sidebar. Text selection is not yet available, so Highlight and Underline mark dragged areas rather than selected text ranges.
 
 ## Interaction
 

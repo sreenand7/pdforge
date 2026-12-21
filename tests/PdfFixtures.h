@@ -10,7 +10,8 @@ namespace offlinepdf::test {
 
 inline QByteArray makePdfWithPagesAndContents(const QList<QSizeF> &pageSizes,
                                               const QByteArray &encryptDictionary,
-                                              const QList<QByteArray> &pageContents)
+                                              const QList<QByteArray> &pageContents,
+                                              const QList<QList<QByteArray>> &pageAnnotations = {})
 {
     QList<QByteArray> objects;
     objects.append("<< /Type /Catalog /Pages 2 0 R >>");
@@ -27,7 +28,7 @@ inline QByteArray makePdfWithPagesAndContents(const QList<QSizeF> &pageSizes,
                    + QByteArray::number(pageSizes.size()) + " >>");
 
     int nextObjectId = static_cast<int>(pageSizes.size()) + 3;
-    QList<QByteArray> streams;
+    QList<QByteArray> extraObjects;
     for (qsizetype index = 0; index < pageSizes.size(); ++index) {
         const QSizeF &pageSize = pageSizes.at(index);
         QByteArray pageObject = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 "
@@ -40,13 +41,26 @@ inline QByteArray makePdfWithPagesAndContents(const QList<QSizeF> &pageSizes,
             if (!streamData.endsWith('\n')) {
                 streamData.append('\n');
             }
-            streams.append("<< /Length " + QByteArray::number(streamData.size())
-                           + " >>\nstream\n" + streamData + "endstream");
+            extraObjects.append("<< /Length " + QByteArray::number(streamData.size())
+                                + " >>\nstream\n" + streamData + "endstream");
+        }
+        if (index < pageAnnotations.size() && !pageAnnotations.at(index).isEmpty()) {
+            QByteArray annots;
+            for (const QByteArray &annotation : pageAnnotations.at(index)) {
+                if (!annots.isEmpty()) {
+                    annots.append(' ');
+                }
+                const int annotationId = nextObjectId++;
+                annots.append(QByteArray::number(annotationId));
+                annots.append(" 0 R");
+                extraObjects.append(annotation);
+            }
+            pageObject += " /Annots [" + annots + "]";
         }
         pageObject += " >>";
         objects.append(pageObject);
     }
-    objects.append(streams);
+    objects.append(extraObjects);
 
     QByteArray trailerExtra;
     if (!encryptDictionary.isEmpty()) {
@@ -94,6 +108,13 @@ inline QByteArray makePdfWithPageContents(const QList<QSizeF> &pageSizes,
                                           const QList<QByteArray> &pageContents)
 {
     return makePdfWithPagesAndContents(pageSizes, {}, pageContents);
+}
+
+inline QByteArray makePdfWithPageAnnotations(
+    const QList<QSizeF> &pageSizes, const QList<QByteArray> &pageContents,
+    const QList<QList<QByteArray>> &pageAnnotations)
+{
+    return makePdfWithPagesAndContents(pageSizes, {}, pageContents, pageAnnotations);
 }
 
 inline QByteArray solidPageContent(const QSizeF &pageSize, int red, int green, int blue)

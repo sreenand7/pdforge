@@ -3,6 +3,8 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QSignalSpy>
 #include <QSizeF>
 #include <QTemporaryDir>
@@ -38,6 +40,8 @@ private slots:
     void timesOutUnresponsiveRenderAndStopsWorker();
     void closesWhileRenderIsPending();
     void closesWhileTileIsPending();
+    void createsListsAndSavesAnnotations();
+    void reportsAnnotationAndSaveErrors();
 };
 
 void WorkerClientTest::cleanup()
@@ -661,6 +665,291 @@ void WorkerClientTest::closesWhileTileIsPending()
     QCOMPARE(errorSpy.count(), 0);
     QVERIFY(client.isReady());
 
+    QVERIFY(client.shutdown());
+    QTRY_VERIFY_WITH_TIMEOUT(stoppedSpy.count() >= 1, 3000);
+    QCOMPARE(errorSpy.count(), 0);
+}
+
+void WorkerClientTest::createsListsAndSavesAnnotations()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QSizeF pageSize(220.0, 140.0);
+    const QString sourcePath = directory.filePath(QStringLiteral("client annotations.pdf"));
+    const QByteArray originalPdf =
+        offlinepdf::test::makePdfWithPageContents(
+            QList<QSizeF>{pageSize},
+            QList<QByteArray>{offlinepdf::test::solidPageContent(pageSize, 255, 255, 255)});
+    QVERIFY(offlinepdf::test::writePdfFixture(sourcePath, originalPdf));
+    const QString savedPath = directory.filePath(QStringLiteral("client saved.pdf"));
+
+    offlinepdf::protocol::Annotation highlight;
+    highlight.pageIndex = 0;
+    highlight.type = offlinepdf::protocol::AnnotationType::Highlight;
+    highlight.rect = offlinepdf::protocol::AnnotationRect{10.0, 20.0, 80.0, 45.0};
+    highlight.color = offlinepdf::protocol::AnnotationColor{255, 235, 59, 128};
+    highlight.borderWidth = 1.0;
+
+    offlinepdf::protocol::Annotation ink;
+    ink.pageIndex = 0;
+    ink.type = offlinepdf::protocol::AnnotationType::Ink;
+    ink.rect = offlinepdf::protocol::AnnotationRect{20.0, 60.0, 100.0, 100.0};
+    ink.color = offlinepdf::protocol::AnnotationColor{30, 64, 175, 255};
+    ink.borderWidth = 2.0;
+    ink.strokes = {{offlinepdf::protocol::AnnotationPoint{25.0, 65.0},
+                    offlinepdf::protocol::AnnotationPoint{95.0, 95.0}}};
+
+    offlinepdf::protocol::Annotation text;
+    text.pageIndex = 0;
+    text.type = offlinepdf::protocol::AnnotationType::Text;
+    text.rect = offlinepdf::protocol::AnnotationRect{150.0, 90.0, 170.0, 110.0};
+    text.color = offlinepdf::protocol::AnnotationColor{255, 220, 0, 255};
+    text.borderWidth = 1.0;
+    text.text = QStringLiteral("Client text note");
+
+    WorkerClient client;
+    QCOMPARE(client.createAnnotation(highlight), quint64(0));
+    QCOMPARE(client.listAnnotations(), quint64(0));
+    offlinepdf::protocol::SaveDocumentRequest saveRequest;
+    saveRequest.destination = savedPath;
+    QCOMPARE(client.saveDocument(saveRequest), quint64(0));
+
+    QSignalSpy readySpy(&client, &WorkerClient::ready);
+    QSignalSpy openedSpy(&client, &WorkerClient::documentOpened);
+    QSignalSpy closedSpy(&client, &WorkerClient::documentClosed);
+    QSignalSpy createdSpy(&client, &WorkerClient::annotationCreated);
+    QSignalSpy listedSpy(&client, &WorkerClient::annotationsListed);
+    QSignalSpy savedSpy(&client, &WorkerClient::documentSaved);
+    QSignalSpy annotationErrorSpy(&client, &WorkerClient::annotationError);
+    QSignalSpy saveErrorSpy(&client, &WorkerClient::saveError);
+    QSignalSpy errorSpy(&client, &WorkerClient::errorOccurred);
+    QSignalSpy stoppedSpy(&client, &WorkerClient::stopped);
+
+    QVERIFY(client.start());
+    QTRY_VERIFY_WITH_TIMEOUT(readySpy.count() >= 1, 3000);
+    const quint64 openId = client.openDocument(sourcePath);
+    QVERIFY(openId != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(openedSpy.count(), 1, 3000);
+    openedSpy.takeFirst();
+
+    const quint64 highlightId = client.createAnnotation(highlight);
+    QVERIFY(highlightId != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(createdSpy.count(), 1, 3000);
+    {
+        const QList<QVariant> args = createdSpy.takeFirst();
+        QCOMPARE(args.at(0).toULongLong(), highlightId);
+        const auto created =
+            qvariant_cast<offlinepdf::protocol::Annotation>(args.at(1));
+        QCOMPARE(created.type, offlinepdf::protocol::AnnotationType::Highlight);
+        QVERIFY(qAbs(created.rect.right - 80.0) < 1.0e-3);
+        QCOMPARE(created.color.alpha, quint8(128));
+    }
+
+    // Queue multiple new request types before responses are processed to make
+    // sure each pending set is tracked and routed independently.
+    const quint64 inkId = client.createAnnotation(ink);
+    const quint64 textId = client.createAnnotation(text);
+    const quint64 listId = client.listAnnotations();
+    saveRequest.expectedDestination =
+        offlinepdf::protocol::DestinationSnapshot{false, 0, 0};
+    const quint64 saveId = client.saveDocument(saveRequest);
+    QVERIFY(inkId != 0);
+    QVERIFY(textId != 0);
+    QVERIFY(listId != 0);
+    QVERIFY(saveId != 0);
+    QVERIFY(inkId != textId);
+    QVERIFY(textId != listId);
+    QVERIFY(listId != saveId);
+
+    QTRY_COMPARE_WITH_TIMEOUT(createdSpy.count(), 2, 5000);
+    QMap<quint64, offlinepdf::protocol::Annotation> createdById;
+    for (int index = 0; index < 2; ++index) {
+        const QList<QVariant> args = createdSpy.takeFirst();
+        createdById.insert(args.at(0).toULongLong(),
+                           qvariant_cast<offlinepdf::protocol::Annotation>(args.at(1)));
+    }
+    QVERIFY(createdById.contains(inkId));
+    QVERIFY(createdById.contains(textId));
+    const auto createdInk = createdById.value(inkId);
+    QCOMPARE(createdInk.type, offlinepdf::protocol::AnnotationType::Ink);
+    QCOMPARE(createdInk.strokes.size(), qsizetype(1));
+    QCOMPARE(createdInk.strokes.at(0).size(), qsizetype(2));
+    const auto createdText = createdById.value(textId);
+    QCOMPARE(createdText.type, offlinepdf::protocol::AnnotationType::Text);
+    QCOMPARE(createdText.text, QStringLiteral("Client text note"));
+
+    QTRY_COMPARE_WITH_TIMEOUT(listedSpy.count(), 1, 3000);
+    {
+        const QList<QVariant> args = listedSpy.takeFirst();
+        QCOMPARE(args.at(0).toULongLong(), listId);
+        const auto annotations = qvariant_cast<QList<offlinepdf::protocol::Annotation>>(
+            args.at(1));
+        QCOMPARE(annotations.size(), 3);
+        QCOMPARE(annotations.at(0).type, offlinepdf::protocol::AnnotationType::Highlight);
+        QCOMPARE(annotations.at(1).type, offlinepdf::protocol::AnnotationType::Ink);
+        QCOMPARE(annotations.at(2).type, offlinepdf::protocol::AnnotationType::Text);
+        QCOMPARE(annotations.at(2).text, QStringLiteral("Client text note"));
+    }
+
+    QTRY_COMPARE_WITH_TIMEOUT(savedSpy.count(), 1, 3000);
+    {
+        const QList<QVariant> args = savedSpy.takeFirst();
+        QCOMPARE(args.at(0).toULongLong(), saveId);
+        QCOMPARE(args.at(1).toString(),
+                 QDir::cleanPath(QFileInfo(savedPath).absoluteFilePath()));
+    }
+    QVERIFY(QFileInfo(savedPath).isFile());
+    QVERIFY(QFileInfo(savedPath).size() > 0);
+    QFile sourceFile(sourcePath);
+    QVERIFY(sourceFile.open(QIODevice::ReadOnly));
+    QCOMPARE(sourceFile.readAll(), originalPdf);
+    QCOMPARE(annotationErrorSpy.count(), 0);
+    QCOMPARE(saveErrorSpy.count(), 0);
+    QCOMPARE(errorSpy.count(), 0);
+
+    const quint64 closeId = client.closeDocument();
+    QVERIFY(closeId != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(closedSpy.count(), 1, 2000);
+    closedSpy.takeFirst();
+    QVERIFY(client.shutdown());
+    QTRY_VERIFY_WITH_TIMEOUT(stoppedSpy.count() >= 1, 3000);
+    QCOMPARE(errorSpy.count(), 0);
+}
+
+void WorkerClientTest::reportsAnnotationAndSaveErrors()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString sourcePath = directory.filePath(QStringLiteral("error source.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(
+        sourcePath, offlinepdf::test::makePdf(QSizeF(120.0, 80.0))));
+    const QString existingPath = directory.filePath(QStringLiteral("existing.pdf"));
+    QVERIFY(offlinepdf::test::writePdfFixture(existingPath, QByteArrayLiteral("existing")));
+
+    offlinepdf::protocol::Annotation annotation;
+    annotation.pageIndex = 0;
+    annotation.type = offlinepdf::protocol::AnnotationType::Underline;
+    annotation.rect = offlinepdf::protocol::AnnotationRect{10.0, 10.0, 60.0, 30.0};
+    annotation.color = offlinepdf::protocol::AnnotationColor{220, 38, 38, 255};
+
+    WorkerClient client;
+    QSignalSpy readySpy(&client, &WorkerClient::ready);
+    QSignalSpy openedSpy(&client, &WorkerClient::documentOpened);
+    QSignalSpy closedSpy(&client, &WorkerClient::documentClosed);
+    QSignalSpy createdSpy(&client, &WorkerClient::annotationCreated);
+    QSignalSpy listedSpy(&client, &WorkerClient::annotationsListed);
+    QSignalSpy savedSpy(&client, &WorkerClient::documentSaved);
+    QSignalSpy annotationErrorSpy(&client, &WorkerClient::annotationError);
+    QSignalSpy saveErrorSpy(&client, &WorkerClient::saveError);
+    QSignalSpy errorSpy(&client, &WorkerClient::errorOccurred);
+    QSignalSpy stoppedSpy(&client, &WorkerClient::stopped);
+
+    QVERIFY(client.start());
+    QTRY_VERIFY_WITH_TIMEOUT(readySpy.count() >= 1, 3000);
+
+    const quint64 noDocCreateId = client.createAnnotation(annotation);
+    QVERIFY(noDocCreateId != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(annotationErrorSpy.count(), 1, 2000);
+    {
+        const QList<QVariant> args = annotationErrorSpy.takeFirst();
+        QCOMPARE(args.at(0).toULongLong(), noDocCreateId);
+        QCOMPARE(args.at(1).toString(), QStringLiteral("no_document_open"));
+        QVERIFY(!args.at(2).toString().isEmpty());
+    }
+
+    const quint64 noDocListId = client.listAnnotations();
+    QVERIFY(noDocListId != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(annotationErrorSpy.count(), 1, 2000);
+    {
+        const QList<QVariant> args = annotationErrorSpy.takeFirst();
+        QCOMPARE(args.at(0).toULongLong(), noDocListId);
+        QCOMPARE(args.at(1).toString(), QStringLiteral("no_document_open"));
+    }
+
+    offlinepdf::protocol::SaveDocumentRequest saveRequest;
+    saveRequest.destination = directory.filePath(QStringLiteral("new.pdf"));
+    const quint64 noDocSaveId = client.saveDocument(saveRequest);
+    QVERIFY(noDocSaveId != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(saveErrorSpy.count(), 1, 2000);
+    {
+        const QList<QVariant> args = saveErrorSpy.takeFirst();
+        QCOMPARE(args.at(0).toULongLong(), noDocSaveId);
+        QCOMPARE(args.at(1).toString(), QStringLiteral("no_document_open"));
+    }
+    QVERIFY(client.isReady());
+
+    const quint64 openedId = client.openDocument(sourcePath);
+    QVERIFY(openedId != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(openedSpy.count(), 1, 3000);
+    openedSpy.takeFirst();
+
+    offlinepdf::protocol::Annotation invalidPage = annotation;
+    invalidPage.pageIndex = 4;
+    const quint64 invalidPageId = client.createAnnotation(invalidPage);
+    QVERIFY(invalidPageId != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(annotationErrorSpy.count(), 1, 2000);
+    {
+        const QList<QVariant> args = annotationErrorSpy.takeFirst();
+        QCOMPARE(args.at(0).toULongLong(), invalidPageId);
+        QCOMPARE(args.at(1).toString(), QStringLiteral("invalid_page"));
+    }
+
+    saveRequest.destination = sourcePath;
+    saveRequest.overwrite = true;
+    const quint64 sameSourceId = client.saveDocument(saveRequest);
+    QVERIFY(sameSourceId != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(saveErrorSpy.count(), 1, 2000);
+    {
+        const QList<QVariant> args = saveErrorSpy.takeFirst();
+        QCOMPARE(args.at(0).toULongLong(), sameSourceId);
+        QCOMPARE(args.at(1).toString(), QStringLiteral("same_as_source"));
+    }
+
+    saveRequest.destination = existingPath;
+    saveRequest.overwrite = false;
+    const quint64 existsId = client.saveDocument(saveRequest);
+    QVERIFY(existsId != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(saveErrorSpy.count(), 1, 2000);
+    {
+        const QList<QVariant> args = saveErrorSpy.takeFirst();
+        QCOMPARE(args.at(0).toULongLong(), existsId);
+        QCOMPARE(args.at(1).toString(), QStringLiteral("destination_exists"));
+    }
+
+    const quint64 emptyDestinationId =
+        client.saveDocument(offlinepdf::protocol::SaveDocumentRequest{});
+    QVERIFY(emptyDestinationId != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(saveErrorSpy.count(), 1, 2000);
+    {
+        const QList<QVariant> args = saveErrorSpy.takeFirst();
+        QCOMPARE(args.at(0).toULongLong(), emptyDestinationId);
+        QCOMPARE(args.at(1).toString(), QStringLiteral("invalid_payload"));
+    }
+
+    QVERIFY(client.isReady());
+    QCOMPARE(createdSpy.count(), 0);
+    QCOMPARE(savedSpy.count(), 0);
+
+    const quint64 validCreateId = client.createAnnotation(annotation);
+    QVERIFY(validCreateId != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(createdSpy.count(), 1, 2000);
+    QCOMPARE(createdSpy.takeFirst().at(0).toULongLong(), validCreateId);
+
+    const quint64 listId = client.listAnnotations();
+    QVERIFY(listId != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(listedSpy.count(), 1, 2000);
+    {
+        const QList<QVariant> args = listedSpy.takeFirst();
+        QCOMPARE(args.at(0).toULongLong(), listId);
+        const auto annotations = qvariant_cast<QList<offlinepdf::protocol::Annotation>>(
+            args.at(1));
+        QCOMPARE(annotations.size(), 1);
+        QCOMPARE(annotations.first().type, offlinepdf::protocol::AnnotationType::Underline);
+    }
+
+    QVERIFY(client.closeDocument() != 0);
+    QTRY_COMPARE_WITH_TIMEOUT(closedSpy.count(), 1, 2000);
+    closedSpy.takeFirst();
     QVERIFY(client.shutdown());
     QTRY_VERIFY_WITH_TIMEOUT(stoppedSpy.count() >= 1, 3000);
     QCOMPARE(errorSpy.count(), 0);

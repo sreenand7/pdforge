@@ -9,7 +9,7 @@ The application has two processes:
 
 PDFium headers and types are confined to `src/worker`. The interface communicates through a versioned message protocol with request identifiers, bounded payloads, and explicit error results. The worker runs as an untrusted-input component: crashes, hangs, and malformed responses must not take down the UI process.
 
-One worker process serves at most one open document at a time. `OpenDocument` loads a local file and returns `DocumentMetadata` containing only the page count and page dimensions; a second open request is rejected until the current document closes. `RenderPage` renders a page of the open document and returns `RenderedPage`; `RenderTile` renders one bounded region of a page at a full-page pixel target and returns `RenderedTile`. `CloseDocument` releases the PDFium document handle and returns `DocumentClosed`, after which the same worker can open another document. `Shutdown` releases any open document and exits. A failed worker is reported and discarded; a new worker is started for the next operation. The client enforces a 15-second operational request timeout and terminates a worker that stops responding. Process isolation contains parser crashes, but it is not a complete operating-system sandbox. Any future sandboxing is added around the worker, not by moving PDF parsing back into the UI process.
+One worker process serves at most one open document at a time. `OpenDocument` loads a local file and returns `DocumentMetadata` containing only the page count and page dimensions; a second open request is rejected until the current document closes. `RenderPage` renders a page of the open document and returns `RenderedPage`; `RenderTile` renders one bounded region of a page at a full-page pixel target and returns `RenderedTile`. `CreateAnnotation` adds a supported annotation to a page and returns `AnnotationCreated`; `ListAnnotations` returns the supported annotations in the open document; `SaveDocument` writes an annotated copy through a checked temporary file and returns `DocumentSaved`. `CloseDocument` releases the PDFium document handle and returns `DocumentClosed`, after which the same worker can open another document. `Shutdown` releases any open document and exits. A failed worker is reported and discarded; a new worker is started for the next operation. The client enforces a 15-second operational request timeout and terminates a worker that stops responding. Process isolation contains parser crashes, but it is not a complete operating-system sandbox. Any future sandboxing is added around the worker, not by moving PDF parsing back into the UI process.
 
 There is no engine factory. The worker directly uses the PDFium adapter. Another engine is introduced only if a concrete requirement cannot be met.
 
@@ -50,27 +50,40 @@ Interactive display uses `RenderTile` and `RenderedTile`, protocol message types
 - Page, zoom, document, and viewport-generation changes discard in-flight request mappings, so late responses are ignored after validation against the current view. Ambiguous or stale responses never enter the cache.
 - If the worker does not answer an operational request within 15 seconds, the client reports an error, terminates the worker, and emits `stopped`; the next open operation starts a fresh worker. A native render call may not be interruptible, so termination is the cancellation mechanism.
 
-Text extraction, search, and annotation work use the same request model when they are implemented. Expensive jobs return progress and can be cancelled between bounded units of work.
+Text extraction, search, and later editing work use the same request model. Expensive jobs return progress and can be cancelled between bounded units of work.
+
+## Annotations
+
+The protocol remains version 1 and adds message types 16–21: `CreateAnnotation`, `AnnotationCreated`, `ListAnnotations`, `AnnotationList`, `SaveDocument`, and `DocumentSaved`. Annotation payloads are bounded JSON:
+
+- An annotation has a zero-based `pageIndex`, `type` (`1` Highlight, `2` Underline, `3` Ink, `4` Text), a PDF-point rectangle (`left`, `bottom`, `right`, `top`), an RGBA `color`, a `borderWidth`, optional `strokes` for Ink, and optional `text` for Text.
+- Limits are 1024 annotations per page, 64 strokes per ink annotation, 4096 points per stroke, 16384 total points per annotation, 4096 text characters, coordinates within ±10,000,000 points, border width at most 72 points, 4096 listed annotations, and save paths up to 4096 characters. Validation rejects non-finite values, inverted or zero-area rectangles, invalid enums, out-of-range channels, strokes outside their rectangle, and text on non-text annotations.
+- `SaveDocument` carries a non-empty destination path, an overwrite flag (default false), and an optional destination snapshot (`exists`, `size`, `lastModifiedMs`). `DocumentSaved` returns the cleaned absolute path.
+- Annotation and save errors use typed codes: `no_document_open`, `invalid_page`, `invalid_payload`, `resource_limit`, `annotation_failed`, `destination_exists`, `same_as_source`, `source_changed`, `destination_changed`, `symlink_not_allowed`, `hard_link_not_allowed`, `permission_denied`, `save_failed`, and `validation_failed`.
+
+PDFium annotation access stays in the worker. The worker creates `FPDF_ANNOT_HIGHLIGHT`, `FPDF_ANNOT_UNDERLINE`, `FPDF_ANNOT_INK`, and sticky-note `FPDF_ANNOT_TEXT` annotations, stores text in `/Contents`, and renders with the `FPDF_ANNOT` flag so annotations are included in tiles and full-page renders. Before saving, the worker renders each annotated page into a 1×1 bitmap with `FPDF_ANNOT` to let PDFium generate `/AP /N` appearance streams. Because PDFium's color getter fails once an appearance stream exists, the worker stores the requested color, border width, and rectangle in `PDForgeColor`, `PDForgeBorder`, and `PDForgeRect` annotation string entries; listing falls back to standard PDFium values for annotations created by other applications. Unsupported annotation subtypes are preserved in the saved file but are not listed or edited.
+
+UI annotation interaction maps viewport coordinates through `PageView` to PDF user-space points (origin bottom-left, y inverted) so zoom, scrollbars, and page changes stay aligned. Highlight and Underline use drag rectangles, Ink records a mouse polyline, and Text opens a text-note dialog before requesting creation. Text selection is not implemented yet, so Highlight and Underline currently mark an area rather than selected glyphs. Successful creation marks the document dirty, invalidates the current page's tiles, and refreshes the title. The annotations live in the worker's PDF document until saved.
 
 ## Coordinates and page state
 
-Use zero-based page indices internally and one-based labels for display. Page geometry stays in PDF points until rendering. Convert between page points, rotated page coordinates, device pixels, and widget coordinates through one shared set of functions. Device-pixel ratio is part of the conversion, and tests cover fractional scaling and rotation before annotation tools are added.
+Use zero-based page indices internally and one-based labels for display. Page geometry stays in PDF points until rendering. Convert between page points, rotated page coordinates, device pixels, and widget coordinates through one shared set of functions in `PageView`. Device-pixel ratio is part of the conversion. Annotation coordinates are stored in PDF points and converted through the same mapping functions.
 
-Each open document has a revision. Edits increment the revision, invalidate affected page renders, and mark the document dirty. Undo and redo operate on document commands, not on rendered images.
+The UI tracks unsaved changes and advances the page-view document generation on annotation edits to discard stale tile responses and invalidate the current page render. Undo and redo, when added, operate on document commands rather than rendered images.
 
 ## Saving and document safety
 
-Saving is implemented with the first editing feature. It follows these rules:
+Save As is implemented for annotated documents. It follows these rules:
 
-- Opening a document never changes it. Save As is the default.
-- Write through a file descriptor for a temporary file in the destination directory, created with restrictive permissions.
-- Let the worker finish and close the output before validating it.
-- Reopen and validate the output with the engine and, where useful, qpdf.
-- Check that the destination has not changed since it was opened before replacing it.
-- Flush the file and directory, then replace the destination atomically only after explicit overwrite intent.
-- Preserve the original if any step fails, and remove temporary files on failure or the next startup.
-- Handle permissions, symbolic links, hard links, ownership, and extended attributes explicitly. Do not silently replace a symlink target or break a hard link without explaining the result.
-- Redaction forces a full rewrite with unused objects removed. Incremental saving must never be used for content removal. Verify the reopened output by extracting text and rendering the affected pages.
+- Opening a document never changes it. Save As always writes to a destination selected by the user; the Save As dialog already confirms existing files, and the worker rechecks the destination snapshot. The open source file is never silently overwritten. Attempting to save onto the open source inode is rejected as `same_as_source`.
+- The worker records the source file's device, inode, size, and nanosecond modification time when opening. Saving is refused with `source_changed` if the source changes before or during the save.
+- The destination is checked without following symlinks: symbolic links, non-regular files, hard-linked files, files owned by another user, and unexpected existing files (unless overwrite was confirmed) are rejected. When the client supplies a destination snapshot, size and modification time must still match.
+- Output is written through a file descriptor for a temporary file in the destination directory, created with `mkstemp` and close-on-exec. Existing permissions are preserved on overwrite; new files use `0600`.
+- The worker finishes writing, sets permissions, flushes with `fsync`, and closes the output before validation. It reopens the temporary file with PDFium and validates page count, page dimensions, and total and per-subtype annotation counts before replacing the destination.
+- After validation and another source/destination check, the temporary file atomically replaces the destination with `rename`, and the destination directory is flushed with `fsync`. The original is preserved if any earlier step fails, and temporary files are removed on failure. A directory-flush failure after rename is reported even though the replacement already occurred.
+- Unsupported annotation subtypes already present in the input are preserved by PDFium's full-document save. Existing annotations of supported subtypes are normalized into the custom metadata keys during appearance generation; invalid or oversized supported annotations are skipped by listing but retained on save.
+
+Current limits: PDFium's generated Underline appearance uses a fixed 1 pt line width, and generated sticky-note Text appearances use PDFium's standard 20×20 note symbol. Highlight/Underline mark dragged areas rather than text selections. Moving, resizing, recoloring, deleting, undo/redo, and annotation sidebars are not implemented. Saved-file validation uses PDFium reopen checks, not an independent extraction path; redaction remains a separate future full-rewrite feature that must never rely on incremental saving or visual coverage.
 
 ## Errors and limits
 

@@ -24,6 +24,9 @@ public:
     quint64 closeDocument();
     quint64 renderPage(int pageIndex, int maxWidth, int maxHeight);
     quint64 renderTile(const offlinepdf::protocol::RenderTileRequest &request);
+    quint64 createAnnotation(const offlinepdf::protocol::Annotation &annotation);
+    quint64 listAnnotations();
+    quint64 saveDocument(const offlinepdf::protocol::SaveDocumentRequest &request);
     bool shutdown();
 
     bool isReady() const;
@@ -41,6 +44,13 @@ signals:
     void tileRendered(quint64 requestId, offlinepdf::protocol::RenderedTile tile);
     void renderError(quint64 requestId, const QString &code, const QString &message);
     void tileError(quint64 requestId, const QString &code, const QString &message);
+    void annotationCreated(quint64 requestId,
+                           const offlinepdf::protocol::Annotation &annotation);
+    void annotationsListed(
+        quint64 requestId, const QList<offlinepdf::protocol::Annotation> &annotations);
+    void annotationError(quint64 requestId, const QString &code, const QString &message);
+    void documentSaved(quint64 requestId, const QString &path);
+    void saveError(quint64 requestId, const QString &code, const QString &message);
     void errorOccurred(const QString &message);
     void stopped();
 
@@ -79,6 +89,9 @@ private:
     QSet<quint64> pendingCloseRequests_;
     QSet<quint64> pendingRenderRequests_;
     QSet<quint64> pendingTileRequests_;
+    QSet<quint64> pendingCreateAnnotationRequests_;
+    QSet<quint64> pendingListAnnotationRequests_;
+    QSet<quint64> pendingSaveRequests_;
     int requestTimeoutMs_ = 0;
     QTimer requestTimer_;
     QTimer handshakeTimer_;

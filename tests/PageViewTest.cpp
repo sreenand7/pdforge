@@ -12,6 +12,7 @@
 #include <QtTest>
 
 #include <initializer_list>
+#include <cmath>
 
 namespace {
 
@@ -19,6 +20,49 @@ QString fixtureWorkerPath()
 {
     return QDir(QCoreApplication::applicationDirPath())
         .filePath(QStringLiteral("worker-test-fixture"));
+}
+
+QRectF pageRectInViewport(const PageView &view)
+{
+    if (!view.hasDocument() || view.pagePixelSize().isEmpty()) {
+        return {};
+    }
+    const qreal dpr = view.devicePixelRatioF() > 0.0 ? view.devicePixelRatioF() : 1.0;
+    const qreal logicalWidth = view.pagePixelSize().width() / dpr;
+    const qreal logicalHeight = view.pagePixelSize().height() / dpr;
+    const QRect viewportRect = view.viewport()->rect();
+    const qreal contentWidth = std::ceil(logicalWidth) + 32.0;
+    const qreal contentHeight = std::ceil(logicalHeight) + 32.0;
+    const qreal x = contentWidth <= viewportRect.width()
+        ? (viewportRect.width() - logicalWidth) / 2.0
+        : 16.0 - view.horizontalScrollBar()->value();
+    const qreal y = contentHeight <= viewportRect.height()
+        ? (viewportRect.height() - logicalHeight) / 2.0
+        : 16.0 - view.verticalScrollBar()->value();
+    return QRectF(x, y, logicalWidth, logicalHeight);
+}
+
+QPoint viewportPoint(const PageView &view, const offlinepdf::protocol::PageSize &page,
+                     qreal x, qreal y)
+{
+    const QRectF pageRect = pageRectInViewport(view);
+    const qreal fx = x / page.width;
+    const qreal fy = 1.0 - y / page.height;
+    return QPoint(qRound(pageRect.left() + fx * pageRect.width()),
+                  qRound(pageRect.top() + fy * pageRect.height()));
+}
+
+void dragOnPage(PageView &view, const QPoint &start, const QPoint &end)
+{
+    QTest::mousePress(view.viewport(), Qt::LeftButton, Qt::NoModifier, start);
+    const int steps = 4;
+    for (int step = 1; step < steps; ++step) {
+        const QPoint point(
+            start.x() + (end.x() - start.x()) * step / steps,
+            start.y() + (end.y() - start.y()) * step / steps);
+        QTest::mouseMove(view.viewport(), point);
+    }
+    QTest::mouseRelease(view.viewport(), Qt::LeftButton, Qt::NoModifier, end);
 }
 
 struct TileRequestLog {
@@ -126,6 +170,9 @@ private slots:
     void coalescesInFlightTileRequests();
     void discardsStaleTileAfterPageChange();
     void discardsStaleTileAfterZoomChange();
+    void emitsAreaAnnotationsWithPdfCoordinatesAcrossZoomAndPages();
+    void emitsInkAndTextAnnotationsAndRejectsInvalidGestures();
+    void invalidatesCurrentPageAndResetsAnnotationInteraction();
 };
 
 void PageViewTest::cleanup()
@@ -367,6 +414,345 @@ void PageViewTest::discardsStaleTileAfterZoomChange()
     QTRY_VERIFY_WITH_TIMEOUT(tileSpy.count() > responsesBeforeStale, 3000);
     QCOMPARE(view.cachedTileCount(), cachedBeforeStale);
     QCOMPARE(renderFailedSpy.count(), 0);
+
+    shutdownClient(client);
+}
+
+void PageViewTest::emitsAreaAnnotationsWithPdfCoordinatesAcrossZoomAndPages()
+{
+    qputenv("OFFLINE_PDF_TEST_WORKER_MODE", "tile_render");
+    qputenv("OFFLINE_PDF_TEST_TILE_DELAY_MS", "5");
+    WorkerClient client(fixtureWorkerPath(), 5000);
+    QSignalSpy readySpy(&client, &WorkerClient::ready);
+    QVERIFY(startReadyClient(client, readySpy));
+
+    PageView view(&client);
+    view.resize(700, 500);
+    view.show();
+    QTest::qWait(20);
+
+    QList<offlinepdf::protocol::Annotation> emitted;
+    connect(&view, &PageView::annotationRequested, this,
+            [&emitted](const offlinepdf::protocol::Annotation &annotation) {
+                emitted.append(annotation);
+            });
+
+    const offlinepdf::protocol::PageSize page0{400.0, 300.0};
+    const offlinepdf::protocol::PageSize page1{200.0, 400.0};
+    view.setDocument(makeMetadata({page0, page1}));
+    view.resetZoom();
+    QCOMPARE(view.zoomPercent(), 100);
+
+    view.setAnnotationTool(PageView::AnnotationTool::Highlight);
+    dragOnPage(view, viewportPoint(view, page0, 100.0, 250.0),
+               viewportPoint(view, page0, 300.0, 100.0));
+    QCOMPARE(emitted.size(), 1);
+    {
+        const auto &annotation = emitted.first();
+        QCOMPARE(annotation.pageIndex, 0);
+        QCOMPARE(annotation.type, offlinepdf::protocol::AnnotationType::Highlight);
+        QVERIFY2(std::abs(annotation.rect.left - 100.0) <= 2.0,
+                 qPrintable(QString::number(annotation.rect.left)));
+        QVERIFY2(std::abs(annotation.rect.bottom - 100.0) <= 2.0,
+                 qPrintable(QString::number(annotation.rect.bottom)));
+        QVERIFY2(std::abs(annotation.rect.right - 300.0) <= 2.0,
+                 qPrintable(QString::number(annotation.rect.right)));
+        QVERIFY2(std::abs(annotation.rect.top - 250.0) <= 2.0,
+                 qPrintable(QString::number(annotation.rect.top)));
+        QCOMPARE(annotation.color.red, quint8(255));
+        QCOMPARE(annotation.color.green, quint8(235));
+        QCOMPARE(annotation.color.blue, quint8(59));
+        QCOMPARE(annotation.color.alpha, quint8(128));
+        QVERIFY2(std::abs(annotation.borderWidth - 1.0) <= 1.0e-4,
+                 qPrintable(QString::number(annotation.borderWidth)));
+    }
+
+    emitted.clear();
+    view.setAnnotationTool(PageView::AnnotationTool::Underline);
+    dragOnPage(view, viewportPoint(view, page0, 250.0, 50.0),
+               viewportPoint(view, page0, 50.0, 200.0));
+    QCOMPARE(emitted.size(), 1);
+    {
+        const auto &annotation = emitted.first();
+        QCOMPARE(annotation.pageIndex, 0);
+        QCOMPARE(annotation.type, offlinepdf::protocol::AnnotationType::Underline);
+        QVERIFY2(std::abs(annotation.rect.left - 50.0) <= 2.0,
+                 qPrintable(QString::number(annotation.rect.left)));
+        QVERIFY2(std::abs(annotation.rect.bottom - 50.0) <= 2.0,
+                 qPrintable(QString::number(annotation.rect.bottom)));
+        QVERIFY2(std::abs(annotation.rect.right - 250.0) <= 2.0,
+                 qPrintable(QString::number(annotation.rect.right)));
+        QVERIFY2(std::abs(annotation.rect.top - 200.0) <= 2.0,
+                 qPrintable(QString::number(annotation.rect.top)));
+        QCOMPARE(annotation.color.alpha, quint8(255));
+    }
+
+    emitted.clear();
+    view.zoomIn();
+    view.zoomIn();
+    view.zoomIn();
+    QCOMPARE(view.zoomPercent(), 200);
+    view.horizontalScrollBar()->setValue(150);
+    view.verticalScrollBar()->setValue(100);
+    QCoreApplication::processEvents();
+
+    view.setAnnotationTool(PageView::AnnotationTool::Highlight);
+    dragOnPage(view, viewportPoint(view, page0, 120.0, 180.0),
+               viewportPoint(view, page0, 280.0, 90.0));
+    QCOMPARE(emitted.size(), 1);
+    {
+        const auto &annotation = emitted.first();
+        QCOMPARE(annotation.pageIndex, 0);
+        QCOMPARE(annotation.type, offlinepdf::protocol::AnnotationType::Highlight);
+        QVERIFY2(std::abs(annotation.rect.left - 120.0) <= 1.5,
+                 qPrintable(QString::number(annotation.rect.left)));
+        QVERIFY2(std::abs(annotation.rect.bottom - 90.0) <= 1.5,
+                 qPrintable(QString::number(annotation.rect.bottom)));
+        QVERIFY2(std::abs(annotation.rect.right - 280.0) <= 1.5,
+                 qPrintable(QString::number(annotation.rect.right)));
+        QVERIFY2(std::abs(annotation.rect.top - 180.0) <= 1.5,
+                 qPrintable(QString::number(annotation.rect.top)));
+    }
+
+    emitted.clear();
+    view.nextPage();
+    QCOMPARE(view.currentPage(), 1);
+    QCOMPARE(view.zoomPercent(), 200);
+    view.setAnnotationTool(PageView::AnnotationTool::Underline);
+    dragOnPage(view, viewportPoint(view, page1, 20.0, 350.0),
+               viewportPoint(view, page1, 150.0, 250.0));
+    QCOMPARE(emitted.size(), 1);
+    {
+        const auto &annotation = emitted.first();
+        QCOMPARE(annotation.pageIndex, 1);
+        QCOMPARE(annotation.type, offlinepdf::protocol::AnnotationType::Underline);
+        QVERIFY2(std::abs(annotation.rect.left - 20.0) <= 1.5,
+                 qPrintable(QString::number(annotation.rect.left)));
+        QVERIFY2(std::abs(annotation.rect.bottom - 250.0) <= 1.5,
+                 qPrintable(QString::number(annotation.rect.bottom)));
+        QVERIFY2(std::abs(annotation.rect.right - 150.0) <= 1.5,
+                 qPrintable(QString::number(annotation.rect.right)));
+        QVERIFY2(std::abs(annotation.rect.top - 350.0) <= 1.5,
+                 qPrintable(QString::number(annotation.rect.top)));
+    }
+
+    shutdownClient(client);
+}
+
+void PageViewTest::emitsInkAndTextAnnotationsAndRejectsInvalidGestures()
+{
+    qputenv("OFFLINE_PDF_TEST_WORKER_MODE", "tile_render");
+    qputenv("OFFLINE_PDF_TEST_TILE_DELAY_MS", "5");
+    WorkerClient client(fixtureWorkerPath(), 5000);
+    QSignalSpy readySpy(&client, &WorkerClient::ready);
+    QVERIFY(startReadyClient(client, readySpy));
+
+    PageView view(&client);
+    view.resize(700, 500);
+    view.show();
+    QTest::qWait(20);
+
+    QList<offlinepdf::protocol::Annotation> emitted;
+    QList<int> textPages;
+    QList<offlinepdf::protocol::AnnotationRect> textRects;
+    connect(&view, &PageView::annotationRequested, this,
+            [&emitted](const offlinepdf::protocol::Annotation &annotation) {
+                emitted.append(annotation);
+            });
+    connect(&view, &PageView::textAnnotationRequested, this,
+            [&textPages, &textRects](int pageIndex,
+                                     const offlinepdf::protocol::AnnotationRect &rect) {
+                textPages.append(pageIndex);
+                textRects.append(rect);
+            });
+
+    const offlinepdf::protocol::PageSize page{400.0, 300.0};
+    view.setDocument(makeMetadata({page}));
+    view.resetZoom();
+    QVERIFY(pageRectInViewport(view).top() > 2.0);
+
+    view.setAnnotationTool(PageView::AnnotationTool::Text);
+    QCOMPARE(view.viewport()->cursor().shape(), Qt::CrossCursor);
+    QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier,
+                      viewportPoint(view, page, 200.0, 150.0));
+    QCOMPARE(textPages.size(), 1);
+    QCOMPARE(textPages.first(), 0);
+    {
+        const auto &rect = textRects.first();
+        QVERIFY2(std::abs(rect.left - 190.0) <= 2.0,
+                 qPrintable(QString::number(rect.left)));
+        QVERIFY2(std::abs(rect.bottom - 140.0) <= 2.0,
+                 qPrintable(QString::number(rect.bottom)));
+        QVERIFY2(std::abs(rect.right - 210.0) <= 2.0,
+                 qPrintable(QString::number(rect.right)));
+        QVERIFY2(std::abs(rect.top - 160.0) <= 2.0,
+                 qPrintable(QString::number(rect.top)));
+    }
+
+    QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier,
+                      viewportPoint(view, page, 2.0, 2.0));
+    QCOMPARE(textRects.size(), 2);
+    {
+        const auto &rect = textRects.last();
+        QVERIFY2(std::abs(rect.left - 0.0) <= 2.0,
+                 qPrintable(QString::number(rect.left)));
+        QVERIFY2(std::abs(rect.bottom - 0.0) <= 2.0,
+                 qPrintable(QString::number(rect.bottom)));
+        QVERIFY2(std::abs(rect.right - 20.0) <= 2.0,
+                 qPrintable(QString::number(rect.right)));
+        QVERIFY2(std::abs(rect.top - 20.0) <= 2.0,
+                 qPrintable(QString::number(rect.top)));
+    }
+
+    QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier,
+                      viewportPoint(view, page, 398.0, 298.0));
+    QCOMPARE(textRects.size(), 3);
+    {
+        const auto &rect = textRects.last();
+        QVERIFY2(std::abs(rect.left - 380.0) <= 2.0,
+                 qPrintable(QString::number(rect.left)));
+        QVERIFY2(std::abs(rect.bottom - 280.0) <= 2.0,
+                 qPrintable(QString::number(rect.bottom)));
+        QVERIFY2(std::abs(rect.right - 400.0) <= 2.0,
+                 qPrintable(QString::number(rect.right)));
+        QVERIFY2(std::abs(rect.top - 300.0) <= 2.0,
+                 qPrintable(QString::number(rect.top)));
+    }
+    QCOMPARE(emitted.size(), 0);
+
+    view.setAnnotationTool(PageView::AnnotationTool::Ink);
+    dragOnPage(view, viewportPoint(view, page, 50.0, 50.0),
+               viewportPoint(view, page, 180.0, 140.0));
+    QCOMPARE(emitted.size(), 1);
+    {
+        const auto &annotation = emitted.first();
+        QCOMPARE(annotation.pageIndex, 0);
+        QCOMPARE(annotation.type, offlinepdf::protocol::AnnotationType::Ink);
+        QCOMPARE(annotation.color.red, quint8(30));
+        QCOMPARE(annotation.color.green, quint8(64));
+        QCOMPARE(annotation.color.blue, quint8(175));
+        QCOMPARE(annotation.color.alpha, quint8(255));
+        QVERIFY2(std::abs(annotation.borderWidth - 2.0) <= 1.0e-4,
+                 qPrintable(QString::number(annotation.borderWidth)));
+        QCOMPARE(annotation.strokes.size(), 1);
+        QVERIFY(annotation.strokes.first().size() >= 3);
+        QVERIFY2(std::abs(annotation.rect.left - 49.0) <= 3.0,
+                 qPrintable(QString::number(annotation.rect.left)));
+        QVERIFY2(std::abs(annotation.rect.bottom - 49.0) <= 3.0,
+                 qPrintable(QString::number(annotation.rect.bottom)));
+        QVERIFY2(std::abs(annotation.rect.right - 181.0) <= 3.0,
+                 qPrintable(QString::number(annotation.rect.right)));
+        QVERIFY2(std::abs(annotation.rect.top - 141.0) <= 3.0,
+                 qPrintable(QString::number(annotation.rect.top)));
+        QVERIFY2(std::abs(annotation.strokes.first().first().x - 50.0) <= 3.0,
+                 qPrintable(QString::number(annotation.strokes.first().first().x)));
+        QVERIFY2(std::abs(annotation.strokes.first().first().y - 50.0) <= 3.0,
+                 qPrintable(QString::number(annotation.strokes.first().first().y)));
+        QVERIFY2(std::abs(annotation.strokes.first().last().x - 180.0) <= 3.0,
+                 qPrintable(QString::number(annotation.strokes.first().last().x)));
+        QVERIFY2(std::abs(annotation.strokes.first().last().y - 140.0) <= 3.0,
+                 qPrintable(QString::number(annotation.strokes.first().last().y)));
+    }
+
+    QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier,
+                      viewportPoint(view, page, 200.0, 150.0));
+    QCOMPARE(emitted.size(), 1);
+
+    view.setAnnotationTool(PageView::AnnotationTool::Highlight);
+    const QPoint tinyStart = viewportPoint(view, page, 200.0, 150.0);
+    QTest::mousePress(view.viewport(), Qt::LeftButton, Qt::NoModifier, tinyStart);
+    QTest::mouseRelease(view.viewport(), Qt::LeftButton, Qt::NoModifier,
+                        tinyStart + QPoint(2, 1));
+    QCOMPARE(emitted.size(), 1);
+
+    view.setAnnotationTool(PageView::AnnotationTool::Text);
+    QTest::mouseClick(view.viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(2, 2));
+    QCOMPARE(textRects.size(), 3);
+    view.setAnnotationTool(PageView::AnnotationTool::Highlight);
+    QTest::mousePress(view.viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(2, 2));
+    QTest::mouseRelease(view.viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(60, 60));
+    QCOMPARE(emitted.size(), 1);
+
+    view.setAnnotationTool(PageView::AnnotationTool::None);
+    QCOMPARE(view.viewport()->cursor().shape(), Qt::ArrowCursor);
+
+    shutdownClient(client);
+}
+
+void PageViewTest::invalidatesCurrentPageAndResetsAnnotationInteraction()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString logPath = directory.filePath(QStringLiteral("tiles.log"));
+
+    qputenv("OFFLINE_PDF_TEST_WORKER_MODE", "tile_render");
+    qputenv("OFFLINE_PDF_TEST_TILE_LOG", logPath.toUtf8());
+    qputenv("OFFLINE_PDF_TEST_TILE_DELAY_MS", "10");
+    WorkerClient client(fixtureWorkerPath(), 5000);
+    QSignalSpy readySpy(&client, &WorkerClient::ready);
+    QVERIFY(startReadyClient(client, readySpy));
+
+    PageView view(&client);
+    view.resize(700, 500);
+    view.show();
+    QTest::qWait(20);
+
+    QList<offlinepdf::protocol::Annotation> emitted;
+    connect(&view, &PageView::annotationRequested, this,
+            [&emitted](const offlinepdf::protocol::Annotation &annotation) {
+                emitted.append(annotation);
+            });
+
+    const offlinepdf::protocol::PageSize page{400.0, 300.0};
+    view.setDocument(makeMetadata({page, page}));
+    view.resetZoom();
+    QTRY_VERIFY_WITH_TIMEOUT(!view.isRendering() && view.cachedTileCount() > 0, 5000);
+
+    QSet<quint64> initialRequestIds;
+    for (const TileRequestLog &entry : tileRequests(logPath)) {
+        initialRequestIds.insert(entry.requestId);
+    }
+    const QPoint start = viewportPoint(view, page, 100.0, 100.0);
+    const QPoint end = viewportPoint(view, page, 300.0, 200.0);
+
+    view.setAnnotationTool(PageView::AnnotationTool::Highlight);
+    QTest::mousePress(view.viewport(), Qt::LeftButton, Qt::NoModifier, start);
+    view.invalidateCurrentPage();
+    QCOMPARE(view.cachedTileCount(), qsizetype(0));
+    QCOMPARE(view.annotationTool(), PageView::AnnotationTool::Highlight);
+    QTest::mouseRelease(view.viewport(), Qt::LeftButton, Qt::NoModifier, end);
+    QCOMPARE(emitted.size(), 0);
+
+    QTRY_VERIFY_WITH_TIMEOUT(
+        [&]() {
+            for (const TileRequestLog &entry : tileRequests(logPath)) {
+                if (!initialRequestIds.contains(entry.requestId)) {
+                    return true;
+                }
+            }
+            return false;
+        }(),
+        5000);
+    QTRY_VERIFY_WITH_TIMEOUT(!view.isRendering() && view.cachedTileCount() > 0, 5000);
+
+    QTest::mousePress(view.viewport(), Qt::LeftButton, Qt::NoModifier, start);
+    view.setAnnotationTool(PageView::AnnotationTool::Underline);
+    QTest::mouseRelease(view.viewport(), Qt::LeftButton, Qt::NoModifier, end);
+    QCOMPARE(emitted.size(), 0);
+
+    view.setAnnotationTool(PageView::AnnotationTool::Highlight);
+    QTest::mousePress(view.viewport(), Qt::LeftButton, Qt::NoModifier, start);
+    view.nextPage();
+    QCOMPARE(view.currentPage(), 1);
+    QTest::mouseRelease(view.viewport(), Qt::LeftButton, Qt::NoModifier, end);
+
+    view.setAnnotationTool(PageView::AnnotationTool::Highlight);
+    QTest::mousePress(view.viewport(), Qt::LeftButton, Qt::NoModifier, start);
+    view.clearDocument();
+    QCOMPARE(view.annotationTool(), PageView::AnnotationTool::None);
+    QCOMPARE(view.viewport()->cursor().shape(), Qt::ArrowCursor);
+    QTest::mouseRelease(view.viewport(), Qt::LeftButton, Qt::NoModifier, end);
+    QCOMPARE(emitted.size(), 0);
 
     shutdownClient(client);
 }
